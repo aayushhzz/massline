@@ -1,0 +1,112 @@
+import { area, openRing, type Pt } from "../geometry/areas";
+import { setbackFootprint, type FootprintPolygon } from "../geometry/footprint";
+import { ASSUMED_RULES } from "../rules/table";
+import { appendPrism, type Mesh } from "./mesh";
+
+// All numbers below are ASSUMED placeholders (see ASSUMED_RULES in src/rules/table.ts), not legal values.
+export type AssumedRules = typeof ASSUMED_RULES;
+export type RuleId = "FAR" | "HEIGHT_CAP" | "ROAD_SETBACK" | "SKY_PLANE" | "SIDE_REAR_SETBACK";
+export type BuildingType = "condo";
+export type RoadEdge = { edgeIndex: number; widthM: number };
+
+// Named constants (not rule values): these bound the search and the input check.
+export const MAX_SEARCH_HEIGHT_M = 200; // upper bound used only when the height cap is turned off
+export const ROAD_WIDTH_RANGE_M = { min: 2, max: 60 }; // SPEC §4 road width validation
+
+// Whether a building type has openings on its side walls. Selects the side/rear setback.
+const HAS_OPENINGS: Record<BuildingType, boolean> = { condo: true };
+
+export type Floor = {
+  index: number;
+  zBottomM: number;
+  zTopM: number;
+  footprint: FootprintPolygon[];
+  areaM2: number;
+};
+
+export type EnvelopeResult = {
+  floors: Floor[];
+  gfaM2: number;
+  volumeM3: number;
+  heightM: number;
+  mesh: Mesh;
+};
+
+// Road-edge base setback from the road width (ASSUMED table).
+export function roadBaseSetback(widthM: number, rules: AssumedRules): number {
+  const row = rules.ROAD_SETBACK_BY_WIDTH.find((r) => widthM <= r.maxWidthM);
+  if (!row) throw new Error(`no road setback for width ${widthM}`);
+  return row.setbackM;
+}
+
+// Sky-plane setback at floor top height h (ASSUMED ratio and base height).
+export function skyPlaneSetback(hM: number, rules: AssumedRules): number {
+  return Math.max(0, rules.SKY_PLANE_RATIO * (hM - rules.SKY_PLANE_BASE_HEIGHT_M));
+}
+
+// Full envelope: stacks per-floor setback footprints up to the height cap and FAR budget.
+// `disabled` switches individual rules off for the what-if view. A disabled rule contributes nothing.
+export function envelope(
+  plot: Pt[],
+  roads: RoadEdge[],
+  buildingType: BuildingType,
+  rules: AssumedRules,
+  disabled: ReadonlySet<RuleId> = new Set(),
+): EnvelopeResult {
+  const ring = openRing(plot);
+  const n = ring.length;
+  for (const r of roads) {
+    if (!Number.isInteger(r.edgeIndex) || r.edgeIndex < 0 || r.edgeIndex >= n) {
+      throw new Error(`road edgeIndex ${r.edgeIndex} out of range`);
+    }
+    if (!(r.widthM >= ROAD_WIDTH_RANGE_M.min && r.widthM <= ROAD_WIDTH_RANGE_M.max)) {
+      throw new Error(`road width ${r.widthM} m outside 2-60 m`);
+    }
+  }
+  const roadByEdge = new Map(roads.map((r) => [r.edgeIndex, r.widthM]));
+  const plotArea = area(ring);
+  const floorM = rules.FLOOR_TO_FLOOR_M;
+  const heightLimitM = disabled.has("HEIGHT_CAP") ? MAX_SEARCH_HEIGHT_M : rules.HEIGHT_CAP_M;
+  const maxFloors = Math.floor(heightLimitM / floorM);
+  const gfaBudget = disabled.has("FAR") ? Infinity : rules.FAR * plotArea;
+  const sideSetback = HAS_OPENINGS[buildingType]
+    ? rules.SIDE_REAR_SETBACK_OPEN_M
+    : rules.SIDE_REAR_SETBACK_SOLID_M;
+
+  const setbacksAt = (topM: number): number[] =>
+    Array.from({ length: n }, (_, i) => {
+      const width = roadByEdge.get(i);
+      if (width === undefined) return disabled.has("SIDE_REAR_SETBACK") ? 0 : sideSetback;
+      const base = disabled.has("ROAD_SETBACK") ? 0 : roadBaseSetback(width, rules);
+      const sky = disabled.has("SKY_PLANE") ? 0 : skyPlaneSetback(topM, rules);
+      return Math.max(base, sky);
+    });
+
+  const floors: Floor[] = [];
+  let gfa = 0;
+  for (let k = 0; k < maxFloors; k++) {
+    const zTop = (k + 1) * floorM;
+    const footprint = setbackFootprint(ring, setbacksAt(zTop));
+    const a = footprint.reduce((s, p) => s + area(p.outer) - p.holes.reduce((h, r) => h + area(r), 0), 0);
+    if (a <= 0) break; // footprints only shrink upward, so nothing more fits
+    if (gfa + a > gfaBudget) break; // FAR cap: whole floors only
+    floors.push({ index: k, zBottomM: k * floorM, zTopM: zTop, footprint, areaM2: a });
+    gfa += a;
+  }
+
+  const mesh: Mesh = { positions: [], indices: [] };
+  for (const f of floors) {
+    for (const p of f.footprint) {
+      if (p.holes.length > 0) throw new Error("envelope mesh does not support holes");
+      appendPrism(mesh, p.outer, f.zBottomM, f.zTopM);
+    }
+  }
+  const heightM = floors.length ? floors[floors.length - 1].zTopM : 0;
+  return {
+    floors,
+    gfaM2: gfa,
+    volumeM3: floors.reduce((s, f) => s + f.areaM2 * floorM, 0),
+    heightM,
+    mesh,
+  };
+}

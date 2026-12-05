@@ -32,3 +32,10 @@ One line per entry. Update after every unit. Write here before acting on any dec
 - unit cp2 perf: src/perf.test.ts A7. 40-vertex concave plot, footprint + areas recompute 28.3 ms on this machine (limit 50 ms). Green.
 - checks.sh (RUN_ID=cp2): test, typecheck, build PASS.
 - Not done: the A2/A5 geometry tests against rules (rules engine is CP2 part 2).
+
+## 2026-12-05 (CP2b assumed-rule envelope)
+- unit cp2b rules+mesh: ASSUMED_RULES block added to src/rules/table.ts (nulls untouched); src/envelope/mesh.ts (ear-clip triangulation, prisms) + mesh.test.ts. Green.
+- unit cp2b envelope: src/envelope/envelope.ts with rule toggles; envelope.test.ts covers hand volumes (full 19123.2 m³, FAR off 20136.96, road off 19077.12, sky off 17740.8, side off 18022.4, height cap 63360 → 157132.8), A4 step-back, and validation. Green.
+- Finding: height cap does not bind on the test plot because FAR and sky plane stop the stack first. The A3 height check uses a variant with FAR and sky plane off.
+- Tolerance: disc corners are 32-gons (about 0.01 m² each), so two volume asserts use ±0.5 m³. Spec allows ±0.5 m².
+- Not done: no 3D view, no map UI. Mesh is a flat position/index array.
