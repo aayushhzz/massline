@@ -4,6 +4,7 @@ import { type LL } from "../state/model";
 export const OVERPASS_URL = "https://overpass-api.de/api/interpreter";
 export const FALLBACK_URL = "site-fallback.geojson"; // relative to the app base, served from public/
 export const OSM_LEVEL_HEIGHT_M = 3.2; // SPEC §5: levels × 3.2 m when height is missing
+export const OVERPASS_TIMEOUT_MS = 15_000; // client-side limit, below the server's 25 s query timeout
 // ASSUMED: used when a building has neither height nor levels. Not an OSM value.
 export const ASSUMED_DEFAULT_LEVELS = 3;
 // ASSUMED: lane width for roads that have lanes but no width tag.
@@ -154,11 +155,15 @@ export async function loadSite(
   } catch {
     // unreadable cache: fall through to the network
   }
+  // Client timeout: a stalled request must not leave the panel on "Loading" forever.
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), OVERPASS_TIMEOUT_MS);
   try {
     const res = await callFetch(deps.fetch, OVERPASS_URL, {
       method: "POST",
       body: new URLSearchParams({ data: overpassQuery(b) }),
-    });
+      signal: ctl.signal,
+    }).finally(() => clearTimeout(timer));
     if (!res.ok) throw new Error(`Overpass HTTP ${res.status}`);
     const data = parseOverpass(await res.json());
     memory.set(key, data);
@@ -169,7 +174,7 @@ export async function loadSite(
     }
     return { data, source: "network" };
   } catch (netErr) {
-    const why = netErr instanceof Error ? netErr.message : String(netErr);
+    const why = ctl.signal.aborted ? `Overpass timed out after ${OVERPASS_TIMEOUT_MS / 1000} s` : netErr instanceof Error ? netErr.message : String(netErr);
     const noFallback = `Site data unavailable (${why}). No offline fallback in public/site-fallback.geojson.`;
     let res: Response;
     try {
