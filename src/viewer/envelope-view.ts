@@ -1,7 +1,7 @@
 // Demo viewer: draws the assumed-rule envelope for the 40 m x 30 m test plot.
 // THREE is loaded as a global from cdnjs (envelope.html). Not part of the app build.
 import { envelope, type RoadEdge } from "../envelope/envelope";
-import { ASSUMED_RULES } from "../rules/table";
+import { RULES } from "../rules/table";
 import { type Pt } from "../geometry/areas";
 
 declare const THREE: any;
@@ -14,7 +14,7 @@ const PLOT: Pt[] = [
 ];
 const ROADS: RoadEdge[] = [{ edgeIndex: 0, widthM: 12 }];
 
-const result = envelope(PLOT, ROADS, "condo", ASSUMED_RULES);
+const result = envelope(PLOT, ROADS, "condo", RULES);
 const host = document.getElementById("view")!;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(getComputedStyle(document.body).backgroundColor);

@@ -51,3 +51,9 @@ One line per entry. Update after every unit. Write here before acting on any dec
 - Not done: zone-inside check and "outside modelled zone" warning (zone pick open). Touch input not tested.
 
 - escalate b1ef23e2-7fde-4543-b5b0-fafd6fed67b6: E=1` environment variable to display a backtrace Please report this issue at: https://github.com/rolldown/rolldown/issues/new?template=panic_report.yml ✗ Build failed in 53ms error during build: [Formatting argument out of range Error: Formatting argument out of range] { code: 'GenericFailure' }
+
+## 2026-12-05 (P1 verified ย.9 rules, CP4 designs)
+- unit cp3 fallback: loadSite rejects an HTML fallback (dev server returns index.html for a missing file) with "No offline fallback" instead of stalling. Tests green.
+- unit p1: VERIFIED_RULES from sources/rules.md (FAR 7, open space 4.5% of GFA, S01–S03 side setbacks by wall height). A1 test reads rules.md (6 tests). Envelope and designs rebuilt on RULES. Hand numbers updated (10 envelope floors, GFA 5264.4; design A 2287.656, design B 3824.8). Typecheck and 97 tests green.
+- Findings: FAR 7 does not bind on the test plot; the height cap does not bind either (footprint runs out first). Both shown as findings in tests.
+- Open: F01–F05 and K01 are VERIFIED in rules.md but kept ASSUMED per instruction. A8 browser check not done. Permeable 50% not modelled.

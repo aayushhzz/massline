@@ -3,7 +3,7 @@
 // Design defaults are ASSUMED. They are not legal values.
 import { area, edges, signedArea, type Pt } from "../geometry/areas";
 import { intersectPolys, differencePolys, areaPolys, type Poly } from "../geometry/clip";
-import { envelope, roadSideSetback, type AssumedRules, type BuildingType, type EnvelopeResult, type RoadEdge, type RuleId } from "../envelope/envelope";
+import { envelope, roadSideSetback, sideSetbackAt, type AssumedRules, type BuildingType, type EnvelopeResult, type RoadEdge, type RuleId } from "../envelope/envelope";
 
 export const PODIUM_FLOORS = 2; // ASSUMED design default: podium floors in design A
 export const TOWER_PLATE_FRACTION = 0.6; // ASSUMED design default: tower plate side as a share of the envelope's short side
@@ -83,9 +83,8 @@ export function generateDesigns(
     slabEdge = edges(ring).reduce((best, e) => (e.length > edges(ring)[best].length ? e.index : best), 0);
     slabWidth = null;
   }
-  const sideSetback = buildingType === "office" ? rules.SIDE_REAR_SETBACK_SOLID_M : rules.SIDE_REAR_SETBACK_OPEN_M;
   const bFloors: DesignFloor[] = env.floors.map((f) => {
-    const start = slabWidth == null ? sideSetback : roadSideSetback(slabWidth, f.zTopM, rules, disabled);
+    const start = slabWidth == null ? sideSetbackAt(f.zTopM, buildingType, rules) : roadSideSetback(slabWidth, f.zTopM, rules, disabled);
     const plate = intersectPolys(f.footprint, slabBand(ring, slabEdge, start, SLAB_DEPTH_M));
     return { index: f.index, zBottomM: f.zBottomM, zTopM: f.zTopM, plate, areaM2: areaPolys(plate) };
   });
@@ -114,15 +113,15 @@ function metrics(
     const efp = env.floors[f.index]?.footprint ?? [];
     return s + areaPolys(differencePolys(f.plate, efp));
   }, 0);
-  const farBudget = rules.FAR * plotArea;
-  const osrRequired = rules.OSR_RATIO * plotArea;
+  const farBudget = rules.FAR_MAX * plotArea;
+  const osrRequired = rules.OPEN_SPACE_MIN_OF_GFA * gfa;
   const checklist: Check[] = [
     {
       rule: "Floor area ratio (FAR)",
-      required: `≤ ${fmt(farBudget)} m² (${rules.FAR} × plot)`,
+      required: `≤ ${fmt(farBudget)} m² (${rules.FAR_MAX} : 1 × plot)`,
       actual: `${fmt(gfa)} m² (${(gfa / plotArea).toFixed(2)} : 1)`,
       pass: disabled.has("FAR") ? null : gfa <= farBudget + 1e-6,
-      source: "ASSUMED_RULES.FAR (placeholder)",
+      source: "VERIFIED P01 (rules.md §2, ข้อ ๑๖(๑))",
     },
     {
       rule: "Height cap",
@@ -132,11 +131,18 @@ function metrics(
       source: "ASSUMED_RULES.HEIGHT_CAP_M (placeholder)",
     },
     {
-      rule: "Open space ratio (OSR)",
-      required: `≥ ${fmt(osrRequired)} m² (${rules.OSR_RATIO} × plot)`,
-      actual: `${fmt(openSpace)} m² (${((openSpace / plotArea) * 100).toFixed(0)}%)`,
+      rule: "Open space (of total floor area)",
+      required: `≥ ${fmt(osrRequired, 1)} m² (${rules.OPEN_SPACE_MIN_OF_GFA * 100}% × total floor area)`,
+      actual: `${fmt(openSpace)} m² open, ground level (plot − footprint)`,
       pass: openSpace >= osrRequired - 1e-6,
-      source: "ASSUMED_RULES.OSR_RATIO (placeholder; open space = plot − ground footprint)",
+      source: "VERIFIED P02/P03 (rules.md §2, ข้อ ๑๖(๒)); open space = plot − ground footprint (D08, simplified)",
+    },
+    {
+      rule: "Permeable share of open space",
+      required: `≥ ${rules.OPEN_SPACE_PERMEABLE_SHARE * 100}% of open space permeable`,
+      actual: "not modelled",
+      pass: null,
+      source: "VERIFIED P02 (rules.md §2); surface permeability not modelled yet",
     },
     {
       rule: "Inside envelope (setbacks and sky plane)",

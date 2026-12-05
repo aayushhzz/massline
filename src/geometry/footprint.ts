@@ -6,8 +6,8 @@ export type FootprintPolygon = { outer: Pt[]; holes: Pt[][] };
 type Ring = [number, number][];
 type Polygon = Ring[];
 
-const DISC_SIDES = 32;
-// Circumscribed polygon: slightly larger than the disc, so the setback is never under-applied.
+const DISC_SIDES = 64;
+// Vertices at r / cos(π/N): polygon edges sit at distance r, so the polygon overshoots the disc by ~π²/(3N²) (0.1% at N = 64).
 const DISC_SCALE = 1 / Math.cos(Math.PI / DISC_SIDES);
 
 function disc(c: Pt, r: number): Ring {
@@ -32,7 +32,7 @@ function edgeStrip(a: Pt, b: Pt, s: number): Polygon[] {
     [b.x - nx, b.y - ny],
     [a.x - nx, a.y - ny],
   ];
-  return [[rect], [disc(a, s)], [disc(b, s)]];
+  return [[rect]];
 }
 
 // Subtracts each edge's setback strip from the plot. setbacks[i] applies to edge i (vertex i to i+1).
@@ -47,10 +47,17 @@ export function setbackFootprint(plot: Pt[], setbacks: number[]): FootprintPolyg
   }
   const subject: Polygon = [ring.map((p) => [p.x, p.y] as [number, number])];
   const clips: Polygon[] = [];
+  const n = ring.length;
   ring.forEach((a, i) => {
     const s = setbacks[i];
     if (s === 0) return;
-    clips.push(...edgeStrip(a, ring[(i + 1) % ring.length], s));
+    clips.push(...edgeStrip(a, ring[(i + 1) % n], s));
+  });
+  // One disc per corner, with the larger of its two edge setbacks. That disc lies inside the strip of the
+  // edge that owns the larger setback, so the union is unchanged and half the corner pieces are saved.
+  ring.forEach((v, i) => {
+    const r = Math.max(setbacks[i], setbacks[(i - 1 + n) % n]);
+    if (r > 0) clips.push([disc(v, r)]);
   });
   if (clips.length === 0) return [{ outer: ring, holes: [] }];
   const result = polygonClipping.difference(subject, ...clips);

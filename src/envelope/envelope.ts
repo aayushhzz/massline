@@ -1,10 +1,10 @@
 import { area, openRing, type Pt } from "../geometry/areas";
 import { setbackFootprint, type FootprintPolygon } from "../geometry/footprint";
-import { ASSUMED_RULES } from "../rules/table";
+import { RULES } from "../rules/table";
 import { appendPrism, type Mesh } from "./mesh";
 
 // All numbers below are ASSUMED placeholders (see ASSUMED_RULES in src/rules/table.ts), not legal values.
-export type AssumedRules = typeof ASSUMED_RULES;
+export type AssumedRules = typeof RULES;
 export type RuleId = "FAR" | "HEIGHT_CAP" | "ROAD_SETBACK" | "SKY_PLANE" | "SIDE_REAR_SETBACK";
 export type BuildingType = "condo" | "office";
 export type RoadEdge = { edgeIndex: number; widthM: number };
@@ -14,8 +14,13 @@ export const MAX_SEARCH_HEIGHT_M = 200; // upper bound used only when the height
 export const ROAD_WIDTH_RANGE_M = { min: 2, max: 60 }; // SPEC §4 road width validation
 
 // Whether a building type has openings on its side walls. Selects the side/rear setback.
-// ASSUMED: office is treated as a solid side wall (1 m setback), condo has openings (2 m). Not a legal split.
-const HAS_OPENINGS: Record<BuildingType, boolean> = { condo: true, office: false };
+// Boundary side/rear setback at wall height hM (VERIFIED S01-S03, rules.md §5.2). Bands are by wall height.
+// Solid walls of an office (§5.2 solid-wall reduction, G8 open) use 0.5 m up to 15 m. Above 15 m they use the opening rule.
+export function sideSetbackAt(hM: number, buildingType: BuildingType, rules: AssumedRules): number {
+  if (hM >= rules.HIGH_RISE_HEIGHT_M) return rules.SIDE_SETBACK_HIGHRISE_M;
+  if (buildingType === "office" && hM <= rules.SOLID_WALL_MAX_HEIGHT_M) return rules.SOLID_WALL_SETBACK_M;
+  return hM <= 9 ? rules.SIDE_SETBACK_OPEN_LE9_M : rules.SIDE_SETBACK_OPEN_9TO23_M;
+}
 
 export type Floor = {
   index: number;
@@ -76,15 +81,12 @@ export function envelope(
   const floorM = rules.FLOOR_TO_FLOOR_M;
   const heightLimitM = disabled.has("HEIGHT_CAP") ? MAX_SEARCH_HEIGHT_M : rules.HEIGHT_CAP_M;
   const maxFloors = Math.floor(heightLimitM / floorM);
-  const gfaBudget = disabled.has("FAR") ? Infinity : rules.FAR * plotArea;
-  const sideSetback = HAS_OPENINGS[buildingType]
-    ? rules.SIDE_REAR_SETBACK_OPEN_M
-    : rules.SIDE_REAR_SETBACK_SOLID_M;
+  const gfaBudget = disabled.has("FAR") ? Infinity : rules.FAR_MAX * plotArea;
 
   const setbacksAt = (topM: number): number[] =>
     Array.from({ length: n }, (_, i) => {
       const width = roadByEdge.get(i);
-      if (width === undefined) return disabled.has("SIDE_REAR_SETBACK") ? 0 : sideSetback;
+      if (width === undefined) return disabled.has("SIDE_REAR_SETBACK") ? 0 : sideSetbackAt(topM, buildingType, rules);
       return roadSideSetback(width, topM, rules, disabled);
     });
 

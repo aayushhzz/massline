@@ -2,7 +2,7 @@
 import { Map as MaplibreMap, type GeoJSONSource, type MapMouseEvent } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import type { FeatureCollection, Feature, Polygon, LineString, Point } from "geojson";
-import { ASSUMED_RULES } from "./rules/table";
+import { RULES } from "./rules/table";
 import { type EnvelopeResult, type BuildingType, type RuleId } from "./envelope/envelope";
 import { generateDesigns, type Design } from "./designs/designs";
 
@@ -193,7 +193,7 @@ function render() {
     const ring = model.valid.ring;
     const metres = ring.map((p) => lonLatToUtm47N(p));
     const roads = roadsFor(model);
-    const gen = generateDesigns(metres, roads, buildingType, ASSUMED_RULES, disabledRules);
+    const gen = generateDesigns(metres, roads, buildingType, RULES, disabledRules);
     envResult = gen.envelope;
     designs = gen.designs;
     recomputeMs = performance.now() - t0;
@@ -260,7 +260,7 @@ function renderPanel() {
     ? `<dl>
         <dt>Floors in envelope</dt><dd>${envResult.floors.length}</dd>
         <dt>Height of envelope</dt><dd>${fmt(envResult.heightM, 1)} m</dd>
-        <dt>Max GFA (FAR used)</dt><dd>${fmt(envResult.gfaM2)} m² (${fmt(envResult.gfaM2 / (v?.areaM2 ?? 1), 2)} : 1 vs ASSUMED FAR ${ASSUMED_RULES.FAR})</dd>
+        <dt>Max GFA (FAR used)</dt><dd>${fmt(envResult.gfaM2)} m² (${fmt(envResult.gfaM2 / (v?.areaM2 ?? 1), 2)} : 1 vs FAR ${RULES.FAR_MAX} : 1, verified P01)</dd>
         <dt>Envelope volume</dt><dd>${fmt(envResult.volumeM3)} m³</dd>
         <dt>Recompute</dt><dd>${fmt(recomputeMs, 1)} ms</dd>
       </dl>`
@@ -285,7 +285,8 @@ function renderPanel() {
     <section>
       <h2>Envelope <span class="tag">ASSUMED rules</span></h2>
       ${env}
-      <p class="muted small">Rules in use (all ASSUMED placeholders, not legal values): FAR ${ASSUMED_RULES.FAR}; road setback ${ASSUMED_RULES.ROAD_SETBACK_BY_WIDTH[0].setbackM} m (≤10 m) / ${ASSUMED_RULES.ROAD_SETBACK_BY_WIDTH[1].setbackM} m; side/rear ${ASSUMED_RULES.SIDE_REAR_SETBACK_OPEN_M} m (open) / ${ASSUMED_RULES.SIDE_REAR_SETBACK_SOLID_M} m (solid); sky plane ${ASSUMED_RULES.SKY_PLANE_RATIO} × (h − ${ASSUMED_RULES.SKY_PLANE_BASE_HEIGHT_M} m); height cap ${ASSUMED_RULES.HEIGHT_CAP_M} m; floor-to-floor ${ASSUMED_RULES.FLOOR_TO_FLOOR_M} m.</p>
+      <p class="muted small">Verified (rules.md): FAR ${RULES.FAR_MAX} : 1 (P01); open space ≥ ${RULES.OPEN_SPACE_MIN_OF_GFA * 100}% of total floor area (P02); boundary side setback ${RULES.SIDE_SETBACK_OPEN_LE9_M} m to 9 m height, ${RULES.SIDE_SETBACK_OPEN_9TO23_M} m to 23 m, ${RULES.SIDE_SETBACK_HIGHRISE_M} m at 23 m and above (S01–S03).</p>
+      <p class="muted small">ASSUMED placeholders, not legal values: road setback ${RULES.ROAD_SETBACK_BY_WIDTH[0].setbackM} m (≤10 m) / ${RULES.ROAD_SETBACK_BY_WIDTH[1].setbackM} m; sky plane ${RULES.SKY_PLANE_RATIO} × (h − ${RULES.SKY_PLANE_BASE_HEIGHT_M} m); height cap ${RULES.HEIGHT_CAP_M} m; floor-to-floor ${RULES.FLOOR_TO_FLOOR_M} m.</p>
     </section>
     <section>
       <h2>Rules <span class="tag">ASSUMED</span></h2>

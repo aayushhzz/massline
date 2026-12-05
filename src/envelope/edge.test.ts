@@ -1,10 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { ASSUMED_RULES } from "../rules/table";
+import { RULES } from "../rules/table";
 import { type Pt } from "../geometry/areas";
 import { envelope, type RoadEdge, type AssumedRules } from "./envelope";
 
-// Each case has a hand-computed expectation. Setbacks: open wall 2 m (condo), solid wall 1 m (office).
-// Floor-to-floor 3.2 m. Height cap 80 m. FAR 5 unless stated.
+// Each case has a hand-computed expectation. Setbacks (VERIFIED S01–S03): 2 m up to 9 m wall height, 3 m up to 23 m,
+// 6 m from 23 m. Office solid walls: 0.5 m up to 15 m (G8 design call). Floor-to-floor 3.2 m. Height cap 80 m. FAR 7.
+// Floor tops: 3.2, 6.4 (s=2); 9.6 .. 22.4 (s=3); 25.6 onward (s=6).
 
 const rect = (w: number, h: number): Pt[] => [
   { x: 0, y: 0 },
@@ -14,73 +15,92 @@ const rect = (w: number, h: number): Pt[] => [
 ];
 
 describe("edge cases: rectangles", () => {
-  it("10 x 10 m condo, no road: footprint 6 x 6 = 36 m², FAR budget 500 m² → 13 floors (468 m²)", () => {
-    const e = envelope(rect(10, 10), [], "condo", ASSUMED_RULES);
-    expect(e.floors).toHaveLength(13);
-    expect(e.gfaM2).toBeCloseTo(468, 6);
+  // 10 x 10 m condo, no road. Footprint = (10 − 2s)², s = 2 for floors 0-1, 3 for floors 2-6, 6 from floor 7 (empty).
+  // Areas: 36, 36, 16, 16, 16, 16, 16. FAR budget 700 m² → all 7 floors fit. GFA = 72 + 80 = 152 m².
+  it("10 x 10 m condo, no road: 7 floors, GFA 152 m²", () => {
+    const e = envelope(rect(10, 10), [], "condo", RULES);
+    expect(e.floors).toHaveLength(7);
+    expect(e.gfaM2).toBeCloseTo(152, 6);
   });
 
-  it("same plot as office (solid 1 m walls): footprint 8 x 8 = 64 m² → 7 floors (448 m²)", () => {
-    const e = envelope(rect(10, 10), [], "office", ASSUMED_RULES);
+  // Office: solid 0.5 m walls up to 15 m (floors 0-3 → footprint 9 × 9 = 81 each), then 3 m (floors 4-6 → 4 × 4 = 16 each).
+  // GFA = 4 × 81 + 3 × 16 = 324 + 48 = 372 m², 7 floors.
+  it("same plot as office (solid walls to 15 m): 7 floors, GFA 372 m²", () => {
+    const e = envelope(rect(10, 10), [], "office", RULES);
     expect(e.floors).toHaveLength(7);
-    expect(e.gfaM2).toBeCloseTo(448, 6);
+    expect(e.gfaM2).toBeCloseTo(372, 6);
   });
 });
 
 describe("edge cases: tiny lot near 100 m² with a narrow soi", () => {
-  // 10 x 10 m (100 m²). Bottom edge is a 3 m soi. Road base 4 m (width ≤ 10 m).
-  // Floor tops 3.2, 6.4, 9.6, 12.8 → road setback 4 m → footprint 6 x 4 = 24 m² each.
-  // Top 16 m → sky plane 6 m → 6 x 2 = 12 m². Top 19.2 m → setback 9.2 m > 8 m → empty.
-  // GFA = 4 × 24 + 12 = 108 m², 5 floors.
+  // 10 x 10 m (100 m²). Bottom edge is a 3 m soi, so road base 4 m (width ≤ 10 m). Road setback r = max(4, h − 10).
+  // Floors 0-1: s = 2 → x ∈ [2, 8], y ∈ [4, 8] → 24 m² each.
+  // Floors 2-3: s = 3 → x ∈ [3, 7], y ∈ [4, 7] → 12 m² each.
+  // Floor 4 (top 16): r = 6, s = 3 → y ∈ [6, 7] → 4 m². Floor 5 (top 19.2): r = 9.2 > 7 → empty.
+  // GFA = 24 + 24 + 12 + 12 + 4 = 76 m², 5 floors, ground footprint 24 m².
   const soi: RoadEdge[] = [{ edgeIndex: 0, widthM: 3 }];
-  it("3 m soi: 5 floors, GFA 108 m², ground footprint 24 m²", () => {
-    const e = envelope(rect(10, 10), soi, "condo", ASSUMED_RULES);
+  it("3 m soi: 5 floors, GFA 76 m², ground footprint 24 m²", () => {
+    const e = envelope(rect(10, 10), soi, "condo", RULES);
     expect(e.floors).toHaveLength(5);
-    expect(e.gfaM2).toBeCloseTo(108, 6);
+    expect(e.gfaM2).toBeCloseTo(76, 6);
     expect(e.floors[0].areaM2).toBeCloseTo(24, 6);
   });
 
   it("2 m and 4 m soi give the same result (both fall in the ≤ 10 m band)", () => {
     for (const w of [2, 4]) {
-      const e = envelope(rect(10, 10), [{ edgeIndex: 0, widthM: w }], "condo", ASSUMED_RULES);
-      expect(e.gfaM2).toBeCloseTo(108, 6);
+      const e = envelope(rect(10, 10), [{ edgeIndex: 0, widthM: w }], "condo", RULES);
+      expect(e.gfaM2).toBeCloseTo(76, 6);
     }
   });
 });
 
 describe("edge cases: triangle", () => {
-  // Right triangle, legs 30 m, area 450 m². All sides open (2 m), no road.
-  // Inradius r0 = 30 − 15√2 = 8.7868. Erosion by 2 m is similar with scale (r0 − 2)/r0 = 0.772385.
-  // Footprint = 450 × 0.772385² ≈ 268.42 m². FAR budget 2250 m² → floor(2250 / 268.42) = 8 floors.
+  // Right triangle, legs 30 m, area 450 m². All sides open, no road. Inradius r0 = 30 − 15√2 = 8.7868.
+  // Erosion by s is similar with scale (r0 − s)/r0, so the area is 450 × ((r0 − s)/r0)².
+  //   s = 2: ratio 0.772385 → 268.42 m² (floors 0-1).   s = 3: ratio 0.658590 → 195.18 m² (floors 2-6).
+  //   s = 6: ratio 0.317147 → 45.26 m² (floors 7 onward; the triangle never empties).
+  // Height cap 80 m → 25 floors. FAR budget 3150 m². GFA = 2 × 268.42 + 5 × 195.18 + 18 × 45.26 = 2327.4 m².
   const tri: Pt[] = [{ x: 0, y: 0 }, { x: 30, y: 0 }, { x: 0, y: 30 }];
-  it("footprint ≈ 268.42 m² and 8 floors", () => {
-    const e = envelope(tri, [], "condo", ASSUMED_RULES);
-    expect(e.floors[0].areaM2).toBeCloseTo(268.42, 0);
-    expect(e.floors).toHaveLength(8);
+  it("footprint ≈ 268.42 m² on the ground floor", () => {
+    const e = envelope(tri, [], "condo", RULES);
+    expect(Math.abs(e.floors[0].areaM2 - 268.42)).toBeLessThan(0.5);
+  });
+
+  it("25 floors (the 80 m cap binds) and GFA ≈ 2327.4 m²", () => {
+    const e = envelope(tri, [], "condo", RULES);
+    expect(e.floors).toHaveLength(25);
+    expect(Math.abs(e.gfaM2 - 2327.4)).toBeLessThan(1);
   });
 });
 
 describe("edge cases: L-shape", () => {
-  // L: 20 x 20 m minus a 10 x 10 m notch (300 m²). Open walls 2 m, no road.
-  // Erosion by 2 m = [2,18]² minus the 2 m neighbourhood of the notch [10,18]²: 256 − (96 + π) = 160 − π ≈ 156.858 m².
-  // FAR budget 1500 m² → floor(1500 / 156.858) = 9 floors.
+  // L: 20 x 20 m minus a 10 x 10 m notch (300 m²). No road.
+  // Floors 0-1 (s = 2): erosion by 2 = 160 − π ≈ 156.858 m² each.
+  // Floors 2-6 (s = 3): erosion by 3 = 105 − 9π/4 ≈ 97.931 m² each.
+  // Floor 7 (s = 6): the 12 m total setback exceeds the 10 m arms, so the footprint is empty.
+  // GFA = 2 × 156.858 + 5 × 97.931 = 803.37 m², 7 floors.
   const L: Pt[] = [
     { x: 0, y: 0 }, { x: 20, y: 0 }, { x: 20, y: 10 }, { x: 10, y: 10 }, { x: 10, y: 20 }, { x: 0, y: 20 },
   ];
-  it("footprint ≈ 156.858 m² and 9 floors", () => {
-    const e = envelope(L, [], "condo", ASSUMED_RULES);
-    expect(e.floors[0].areaM2).toBeCloseTo(160 - Math.PI, 0);
-    expect(e.floors).toHaveLength(9);
+  it("footprint ≈ 156.858 m² on the ground floor", () => {
+    const e = envelope(L, [], "condo", RULES);
+    expect(Math.abs(e.floors[0].areaM2 - (160 - Math.PI))).toBeLessThan(0.5);
+  });
+
+  it("7 floors and GFA ≈ 803.37 m²", () => {
+    const e = envelope(L, [], "condo", RULES);
+    expect(e.floors).toHaveLength(7);
+    expect(Math.abs(e.gfaM2 - 803.37)).toBeLessThan(1);
   });
 });
 
 describe("edge cases: high-rise threshold at and just below 23 m", () => {
   // Only the height cap is binding here: FAR is raised so it cannot bind. Floor-to-floor 3.2 m.
   // Cap 23 m → floor(23 / 3.2) = 7 floors, top 22.4 m. Cap 22.99 m → also 7 floors.
-  // Cap 22.39 m → 6 floors, top 19.2 m.
+  // Cap 22.39 m → 6 floors, top 19.2 m. Floor 6 (top 22.4 m) is still below 23 m, so its side setback is 3 m.
   const plot = rect(40, 30);
   const roads: RoadEdge[] = [{ edgeIndex: 0, widthM: 12 }];
-  const withCap = (cap: number): AssumedRules => ({ ...ASSUMED_RULES, HEIGHT_CAP_M: cap, FAR: 100 }) as unknown as AssumedRules;
+  const withCap = (cap: number): AssumedRules => ({ ...RULES, HEIGHT_CAP_M: cap, FAR_MAX: 100 }) as unknown as AssumedRules;
 
   it("cap 23 m: 7 floors, top 22.4 m", () => {
     const e = envelope(plot, roads, "condo", withCap(23));
