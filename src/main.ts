@@ -1,9 +1,10 @@
 // App shell: MapLibre map, plot drawing and drag, road picking, envelope and OSM context in one scene.
-import { Map as MaplibreMap, type GeoJSONSource, type MapMouseEvent } from "maplibre-gl";
+import { Map as MaplibreMap, type MapMouseEvent } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import type { FeatureCollection, Feature, Polygon, LineString, Point } from "geojson";
 import { RULES } from "./rules/table";
 import { type EnvelopeResult, type BuildingType, type RuleId } from "./envelope/envelope";
+import { setSourceData, type SourceLike } from "./map/source";
 import { generateDesigns, type Design } from "./designs/designs";
 
 const RULE_IDS: RuleId[] = ["FAR", "HEIGHT_CAP", "ROAD_SETBACK", "SKY_PLANE", "SIDE_REAR_SETBACK"];
@@ -54,7 +55,7 @@ const empty = (): FeatureCollection => ({ type: "FeatureCollection", features: [
 
 function setData(id: string, fc: FeatureCollection) {
   if (!mapReady) return;
-  (map.getSource(id) as GeoJSONSource).setData(fc);
+  setSourceData({ getSource: (x) => map.getSource(x) as unknown as SourceLike | undefined }, id, fc); // skips a missing source
 }
 
 // ---------- geometry for display (lon/lat) ----------
