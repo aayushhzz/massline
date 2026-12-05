@@ -1,0 +1,11 @@
+{
+  "allow_write": ["src/**", "e2e/**", "public/**", "docs/**", "index.html", "vite.config.ts", "tsconfig.json", "package.json", "harness/PROGRESS.md", "harness/HARNESS-LOG.md", "harness/PROPOSALS.md", "AGENTS.md"],
+  "deny_write": ["harness/walls.json", "harness/hooks/**", "harness/IMPROVE.md", "harness/traces/**", "harness/status.json", ".claude/settings.json", ".access_key", "start_response.json", "brief.md"],
+  "allow_read": ["**"],
+  "deny_read": [".access_key", "start_response.json"],
+  "allow_bash": ["npm test", "npm run", "npx vitest", "npx tsc", "npx vite", "npx playwright test", "bash harness/checks.sh", "git status", "git diff", "git add", "git commit", "git log", "ls", "cat docs", "python3 harness/hooks/gen_permissions.py"],
+  "deny_bash": ["git push --force", "git push -f", "rm -rf", "cat .access_key", "cat start_response.json"],
+  "allow_tools": ["WebSearch"],
+  "ask": ["Edit(harness/checks.sh)", "Edit(harness/contract.md)", "Edit(package-lock.json)", "Bash(npm install:*)", "Bash(npm i:*)", "Bash(git push:*)", "Bash(npx vercel:*)", "Bash(vercel:*)", "Bash(npx wrangler:*)"],
+  "network_allow": ["overpass-api.de", "tiles.openfreemap.org", "ratchakitcha.soc.go.th", "cpd.bangkok.go.th", "webportal.bangkok.go.th", "dpt.go.th", "www.dpt.go.th", "krisdika.go.th", "www.krisdika.go.th", "th.wikipedia.org", "en.wikipedia.org", "wiki.openstreetmap.org", "maplibre.org"]
+}

@@ -1,0 +1,117 @@
+{
+  "permissions": {
+    "allow": [
+      "Edit(src/**)",
+      "Edit(e2e/**)",
+      "Edit(public/**)",
+      "Edit(docs/**)",
+      "Edit(index.html)",
+      "Edit(vite.config.ts)",
+      "Edit(tsconfig.json)",
+      "Edit(package.json)",
+      "Edit(harness/PROGRESS.md)",
+      "Edit(harness/HARNESS-LOG.md)",
+      "Edit(harness/PROPOSALS.md)",
+      "Edit(AGENTS.md)",
+      "Read(**)",
+      "Bash(npm test:*)",
+      "Bash(npm run:*)",
+      "Bash(npx vitest:*)",
+      "Bash(npx tsc:*)",
+      "Bash(npx vite:*)",
+      "Bash(npx playwright test:*)",
+      "Bash(bash harness/checks.sh:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(git log:*)",
+      "Bash(ls:*)",
+      "Bash(cat docs:*)",
+      "Bash(python3 harness/hooks/gen_permissions.py:*)",
+      "WebSearch",
+      "WebFetch(domain:overpass-api.de)",
+      "WebFetch(domain:tiles.openfreemap.org)",
+      "WebFetch(domain:ratchakitcha.soc.go.th)",
+      "WebFetch(domain:cpd.bangkok.go.th)",
+      "WebFetch(domain:webportal.bangkok.go.th)",
+      "WebFetch(domain:dpt.go.th)",
+      "WebFetch(domain:www.dpt.go.th)",
+      "WebFetch(domain:krisdika.go.th)",
+      "WebFetch(domain:www.krisdika.go.th)",
+      "WebFetch(domain:th.wikipedia.org)",
+      "WebFetch(domain:en.wikipedia.org)",
+      "WebFetch(domain:wiki.openstreetmap.org)",
+      "WebFetch(domain:maplibre.org)"
+    ],
+    "deny": [
+      "Edit(harness/walls.json)",
+      "Edit(harness/hooks/**)",
+      "Edit(harness/IMPROVE.md)",
+      "Edit(harness/traces/**)",
+      "Edit(harness/status.json)",
+      "Edit(.claude/settings.json)",
+      "Edit(.access_key)",
+      "Edit(start_response.json)",
+      "Edit(brief.md)",
+      "Read(.access_key)",
+      "Read(start_response.json)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Bash(rm -rf:*)",
+      "Bash(cat .access_key:*)",
+      "Bash(cat start_response.json:*)",
+      "Bash(curl:*)",
+      "Bash(wget:*)",
+      "Bash(ssh:*)"
+    ],
+    "ask": [
+      "Edit(harness/checks.sh)",
+      "Edit(harness/contract.md)",
+      "Edit(package-lock.json)",
+      "Bash(npm install:*)",
+      "Bash(npm i:*)",
+      "Bash(git push:*)",
+      "Bash(npx vercel:*)",
+      "Bash(vercel:*)",
+      "Bash(npx wrangler:*)"
+    ]
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/harness/hooks/trace.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/harness/hooks/trace.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/harness/hooks/gate.py\"",
+            "timeout": 600
+          }
+        ]
+      }
+    ]
+  }
+}
