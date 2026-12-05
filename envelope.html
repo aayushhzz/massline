@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Envelope preview (assumed rules)</title>
+    <style>
+      :root { --bg:#f5f5f2; --fg:#1d1d1b; --warn:#8a4b00; --warnbg:#fff3dc; }
+      @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg:#16181a; --fg:#eceae4; --warn:#ffd08a; --warnbg:#3a2a10; } }
+      :root[data-theme="dark"] { --bg:#16181a; --fg:#eceae4; --warn:#ffd08a; --warnbg:#3a2a10; }
+      html, body { margin:0; height:100%; background:var(--bg); color:var(--fg); font-family: system-ui, sans-serif; }
+      #banner { position:fixed; top:12px; left:12px; right:12px; padding:8px 12px; background:var(--warnbg); color:var(--warn); border-radius:6px; font-size:14px; z-index:2; }
+      #view { position:absolute; inset:0; }
+    </style>
+  </head>
+  <body>
+    <div id="banner">ASSUMED RULE VALUES. Not legal values. Bangkok 2556 gazette not yet verified. Drag to rotate, scroll to zoom.</div>
+    <div id="view"></div>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script type="module" src="/src/viewer/envelope-view.ts"></script>
+  </body>
+</html>
