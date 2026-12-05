@@ -132,11 +132,20 @@ describe("loadSite: cache and fallback", () => {
     const fallback = toGeoJSON(parseOverpass(fixture));
     const fetchFn = (async (url: string) => {
       if (String(url).includes("overpass")) throw new TypeError("offline");
-      return new Response(JSON.stringify(fallback), { status: 200 });
+      return new Response(JSON.stringify(fallback), { status: 200, headers: { "content-type": "application/geo+json" } });
     }) as unknown as typeof fetch;
     const r = await loadSite(bboxAround([{ lon: 100.6, lat: 13.6 }, { lon: 100.601, lat: 13.601 }]), { fetch: fetchFn, storage: null });
     expect(r.source).toBe("fallback");
     expect(r.data.buildings).toHaveLength(3);
+  });
+
+  it("a fallback that answers with HTML (missing file on the dev server) is rejected with a clear message", async () => {
+    const fetchFn = (async (url: string) => {
+      if (String(url).includes("overpass")) return new Response("bad gateway", { status: 502 });
+      return new Response("<!doctype html><html></html>", { status: 200, headers: { "content-type": "text/html" } });
+    }) as unknown as typeof fetch;
+    const b = bboxAround([{ lon: 100.9, lat: 13.9 }, { lon: 100.901, lat: 13.901 }]);
+    await expect(loadSite(b, { fetch: fetchFn, storage: null })).rejects.toThrow(/No offline fallback/);
   });
 
   it("reports a clear error when both Overpass and the fallback are unavailable", async () => {

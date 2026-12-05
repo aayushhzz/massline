@@ -168,9 +168,18 @@ export async function loadSite(
       // quota or private mode: keep the memory copy only
     }
     return { data, source: "network" };
-  } catch {
-    const res = await callFetch(deps.fetch, deps.fallbackUrl ?? FALLBACK_URL);
-    if (!res.ok) throw new Error("No site data: Overpass unreachable and no offline fallback");
+  } catch (netErr) {
+    const why = netErr instanceof Error ? netErr.message : String(netErr);
+    const noFallback = `Site data unavailable (${why}). No offline fallback in public/site-fallback.geojson.`;
+    let res: Response;
+    try {
+      res = await callFetch(deps.fetch, deps.fallbackUrl ?? FALLBACK_URL);
+    } catch {
+      throw new Error(noFallback);
+    }
+    // The dev server answers a missing file with index.html (200), so check the type before parsing.
+    const isJson = (res.headers.get("content-type") ?? "").includes("json") || (res.headers.get("content-type") ?? "").includes("geo+json");
+    if (!res.ok || !isJson) throw new Error(noFallback);
     return { data: fromGeoJSON(await res.json()), source: "fallback" };
   }
 }
