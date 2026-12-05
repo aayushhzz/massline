@@ -287,7 +287,7 @@ function renderPanel() {
       <h2>Envelope <span class="tag">ASSUMED rules</span></h2>
       ${env}
       <p class="muted small">Verified (rules.md): FAR ${RULES.FAR_MAX} : 1 (P01); open space ≥ ${RULES.OPEN_SPACE_MIN_OF_GFA * 100}% of total floor area (P02); boundary side setback ${RULES.SIDE_SETBACK_OPEN_LE9_M} m to 9 m height, ${RULES.SIDE_SETBACK_OPEN_9TO23_M} m to 23 m, ${RULES.SIDE_SETBACK_HIGHRISE_M} m at 23 m and above (S01–S03).</p>
-      <p class="muted small">ASSUMED placeholders, not legal values: road setback ${RULES.ROAD_SETBACK_BY_WIDTH[0].setbackM} m (≤10 m) / ${RULES.ROAD_SETBACK_BY_WIDTH[1].setbackM} m; sky plane ${RULES.SKY_PLANE_RATIO} × (h − ${RULES.SKY_PLANE_BASE_HEIGHT_M} m); height cap ${RULES.HEIGHT_CAP_M} m; floor-to-floor ${RULES.FLOOR_TO_FLOOR_M} m.</p>
+      <p class="muted small">ASSUMED placeholders, not legal values: height cap ${RULES.HEIGHT_CAP_M} m; floor-to-floor ${RULES.FLOOR_TO_FLOOR_M} m. Road setback (F02–F05) and sky plane (K01, 2 × (W + d)) are verified.</p>
     </section>
     <section>
       <h2>Rules <span class="tag">ASSUMED</span></h2>

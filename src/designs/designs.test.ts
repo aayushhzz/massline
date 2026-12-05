@@ -4,14 +4,13 @@ import { type Pt } from "../geometry/areas";
 import { generateDesigns } from "./designs";
 import { type RoadEdge, type RuleId, type AssumedRules } from "../envelope/envelope";
 
-// Test plot: 40 m x 30 m (1200 m²). Edge 0 (bottom) faces a 12 m road. Envelope: 10 floors (see envelope.test.ts).
-// Design A: podium floors 0-1 = envelope footprint (792 each); tower floors 2-9 = centred square, 0.6 × short side.
-//   Squares: 12.6² ×3 (floors 2-4), 10.68² (floor 5), 8.76² (floor 6), 5.04² (floor 7), 3.12² (floor 8), 1.2² (floor 9).
-//   Tower sum = 476.28 + 114.0624 + 76.7376 + 25.4016 + 9.7344 + 1.44 = 703.656. GFA = 1584 + 703.656 = 2287.656 m².
-//   Ground footprint 792 m². Open space 408 m² (34%). Permeable share not modelled.
-// Design B: 14 m slab from the road-side setback line: 504, 504, 476, 476, 476, 476, 476, 235.2, 145.6, 56.
-//   GFA = 3824.8 m². Ground footprint 504 m². Open space 696 m² (58%).
-// Required open space is 4.5% of total floor area (VERIFIED P02/P03): A needs 102.9 m², B needs 172.1 m².
+// Test plot: 40 m x 30 m (1200 m²). Edge 0 (bottom) faces a 12 m road. Envelope: 11 floors (see envelope.test.ts).
+// Design A: podium floors 0-1 = envelope footprint (36 × 26.8 = 964.8 each); tower floors 2-10 = centred square, 0.6 × short side.
+//   Squares: 15.48² = 239.6304 ×5 (floors 2-6, footprint 34 × 25.8); 10.8² = 116.64 ×4 (floors 7-10, footprint 28 × 18).
+//   GFA = 1929.6 + 1198.152 + 466.56 = 3594.312 m². Ground footprint 964.8 m². Open space 235.2 m² (19.6%).
+// Design B: 14 m slab from the road-side setback line: 504, 504, 476 ×5, 392 ×4 (floors 7-10).
+//   GFA = 4956 m². Ground footprint 504 m². Open space 696 m² (58%).
+// Required open space is 4.5% of total floor area (VERIFIED P02/P03): A needs 161.7 m², B needs 223.0 m².
 const PLOT: Pt[] = [
   { x: 0, y: 0 },
   { x: 40, y: 0 },
@@ -31,16 +30,16 @@ describe("A6: both designs lie inside the envelope and checklists match the hand
     }
   });
 
-  it("design A: GFA 2287.656 m², footprint 792 m², open space 34%, FAR used 1.906", () => {
-    expect(A.gfaM2).toBeCloseTo(2287.656, 2);
-    expect(A.footprintM2).toBeCloseTo(792, 6);
-    expect(A.openSpacePct).toBeCloseTo(34, 6);
-    expect(A.farUsed).toBeCloseTo(2287.656 / 1200, 6);
-    expect(A.heightM).toBeCloseTo(32, 9);
+  it("design A: GFA 3594.312 m², footprint 964.8 m², open space 19.6%, FAR used 2.995", () => {
+    expect(A.gfaM2).toBeCloseTo(3594.312, 2);
+    expect(A.footprintM2).toBeCloseTo(964.8, 6);
+    expect(A.openSpacePct).toBeCloseTo(19.6, 6);
+    expect(A.farUsed).toBeCloseTo(3594.312 / 1200, 6);
+    expect(A.heightM).toBeCloseTo(35.2, 9);
   });
 
-  it("design B: GFA 3824.8 m², footprint 504 m², open space 58%", () => {
-    expect(B.gfaM2).toBeCloseTo(3824.8, 2);
+  it("design B: GFA 4956 m², footprint 504 m², open space 58%", () => {
+    expect(B.gfaM2).toBeCloseTo(4956, 2);
     expect(B.footprintM2).toBeCloseTo(504, 6);
     expect(B.openSpacePct).toBeCloseTo(58, 6);
   });
@@ -62,8 +61,8 @@ describe("A6: both designs lie inside the envelope and checklists match the hand
   });
 
   it("a failing design is still returned and its failing row is marked false", () => {
-    // Open space ratio 0.18 of total floor area: A needs 411.8 m² and has 408 (fail). B needs 688.5 m² and has 696 (pass).
-    const red = generateDesigns(PLOT, ROADS, "condo", { ...RULES, OPEN_SPACE_MIN_OF_GFA: 0.18 } as unknown as AssumedRules).designs;
+    // Open space ratio 0.10 of total floor area: A needs 359.4 m² and has 235.2 (fail). B needs 495.6 m² and has 696 (pass).
+    const red = generateDesigns(PLOT, ROADS, "condo", { ...RULES, OPEN_SPACE_MIN_OF_GFA: 0.1 } as unknown as AssumedRules).designs;
     expect(red[0].pass).toBe(false);
     expect(red[0].checklist[2].pass).toBe(false);
     expect(red[1].pass).toBe(true);
@@ -72,19 +71,24 @@ describe("A6: both designs lie inside the envelope and checklists match the hand
 
 describe("rule toggles change the designs", () => {
   const base = generateDesigns(PLOT, ROADS, "condo", RULES).designs[0].gfaM2;
-  const changes: RuleId[] = ["ROAD_SETBACK", "SKY_PLANE", "SIDE_REAR_SETBACK"];
-  for (const rule of changes) {
+  for (const rule of ["ROAD_SETBACK", "SIDE_REAR_SETBACK"] as RuleId[]) {
     it(`turning ${rule} off changes design A`, () => {
       const off = generateDesigns(PLOT, ROADS, "condo", RULES, new Set([rule])).designs[0];
       expect(Math.abs(off.gfaM2 - base)).toBeGreaterThan(1);
     });
   }
 
-  // FINDING (not a pass): at FAR 7 the FAR budget (8400 m²) and the 80 m cap do not bind on the test plot.
-  // The envelope stops when its footprint runs out (after 10 floors), so turning either off leaves design A unchanged.
-  it("FAR does NOT change design A on the test plot (not binding at FAR 7)", () => {
-    const off = generateDesigns(PLOT, ROADS, "condo", RULES, new Set<RuleId>(["FAR"])).designs[0];
+  // FINDING: the sky plane (K01, 2 × (W + d)) does not bind on this plot. Its setback stays below the 6 m
+  // high-rise base for all 11 envelope floors, so turning it off leaves design A unchanged.
+  it("sky plane does NOT change design A on the test plot (not binding)", () => {
+    const off = generateDesigns(PLOT, ROADS, "condo", RULES, new Set<RuleId>(["SKY_PLANE"])).designs[0];
     expect(off.gfaM2).toBeCloseTo(base, 6);
+  });
+
+  // FINDING: FAR 7 binds on this plot (verified P01). Turning it off adds floors to design A.
+  it("FAR binds design A: turning FAR off increases GFA", () => {
+    const off = generateDesigns(PLOT, ROADS, "condo", RULES, new Set<RuleId>(["FAR"])).designs[0];
+    expect(off.gfaM2).toBeGreaterThan(base + 1);
   });
 
   it("height cap does NOT change design A on the test plot (footprint runs out first)", () => {

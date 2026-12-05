@@ -41,6 +41,19 @@ describe("A1: VERIFIED_RULES match sources/rules.md", () => {
     expect(md).toContain("G8");
   });
 
+  it("F02–F05 road setbacks and K01 sky-plane ratio match rules.md", () => {
+    expect(VERIFIED_RULES.ROAD_CENTRE_LT10_M).toBe(6);
+    expect(row("F02")).toContain("6 m from road centreline");
+    expect(VERIFIED_RULES.ROAD_10_20_FRACTION).toBe(0.1);
+    expect(row("F03")).toContain("1/10 of road width");
+    expect(VERIFIED_RULES.ROAD_GT20_M).toBe(2);
+    expect(row("F04")).toContain("**2 m**");
+    expect(VERIFIED_RULES.ROAD_HIGHRISE_M).toBe(6);
+    expect(row("F05")).toContain("**6.00 m**");
+    expect(VERIFIED_RULES.SKY_PLANE_RATIO).toBe(2);
+    expect(row("K01")).toContain("2 × (W + d)");
+  });
+
   it("no table key claims a VERIFIED value that rules.md does not have", () => {
     // Keys that carry a value are all covered above. This guards against a new unverified key sneaking in here.
     expect(Object.keys(VERIFIED_RULES).sort()).toEqual([
@@ -48,9 +61,14 @@ describe("A1: VERIFIED_RULES match sources/rules.md", () => {
       "HIGH_RISE_HEIGHT_M",
       "OPEN_SPACE_MIN_OF_GFA",
       "OPEN_SPACE_PERMEABLE_SHARE",
+      "ROAD_10_20_FRACTION",
+      "ROAD_CENTRE_LT10_M",
+      "ROAD_GT20_M",
+      "ROAD_HIGHRISE_M",
       "SIDE_SETBACK_HIGHRISE_M",
       "SIDE_SETBACK_OPEN_9TO23_M",
       "SIDE_SETBACK_OPEN_LE9_M",
+      "SKY_PLANE_RATIO",
       "SOLID_WALL_MAX_HEIGHT_M",
       "SOLID_WALL_SETBACK_M",
     ]);

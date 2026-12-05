@@ -38,24 +38,23 @@ export const VERIFIED_RULES = {
   // §5.2 solid-wall reduction (paraphrase, G8 open): 0.5 m for solid walls up to 15 m. Design call, see DECISIONS.md.
   SOLID_WALL_SETBACK_M: 0.5,
   SOLID_WALL_MAX_HEIGHT_M: 15,
+  // F02: listed buildings (> 2 floors or > 8 m), road ROW < 10 m: 6 m from road centreline (MR 55 §41(1); BMA ข้อ ๕๐(1)).
+  // F01 (3 m from centreline, ROW < 6 m) is less strict for listed buildings, so F02 alone is used.
+  ROAD_CENTRE_LT10_M: 6.0,
+  // F03: same buildings, road ROW 10–20 m: 1/10 of road width from the road boundary (MR 55 §41(2); BMA ข้อ ๕๐(2)).
+  ROAD_10_20_FRACTION: 0.1,
+  // F04: same buildings, road ROW > 20 m: 2 m from the road boundary (MR 55 §41(3); BMA ข้อ ๕๐(3)).
+  ROAD_GT20_M: 2.0,
+  // F05: high-rise or extra-large, any road: 6.00 m from the public road (MR 33 ข้อ ๔).
+  ROAD_HIGHRISE_M: 6.0,
+  // K01: height at distance d from the front boundary ≤ 2 × (W + d) (MR 55 §44; BMA ข้อ ๔๙). Ratio 2.0.
+  SKY_PLANE_RATIO: 2.0,
 } as const;
 
-// ASSUMED_RULES: PLACEHOLDER VALUES FOR BUILDING THE ENVELOPE ONLY.
-// These are NOT legal values and NOT sourced from Bangkok 2556. The gazette was unavailable.
+// ASSUMED_RULES: PLACEHOLDER VALUES, NOT LEGAL VALUES. The gazette was unavailable for these.
 // Replace each with the real value (and cite it in docs/RULES.md) when it is found.
-// The null constants above stay null until then.
 export const ASSUMED_RULES = {
-  // ASSUMED (no VERIFIED row yet, rules.md F01-F05 and K01 exist but were not adopted, see DECISIONS.md):
-  // road-edge base setback by road width (m). First row whose maxWidthM >= road width applies.
-  ROAD_SETBACK_BY_WIDTH: [
-    { maxWidthM: 10, setbackM: 4 },
-    { maxWidthM: Infinity, setbackM: 6 },
-  ],
-  // Side and rear setbacks are VERIFIED (VERIFIED_RULES, S01-S03 by wall height), not ASSUMED here.
-  // ASSUMED: sky plane. Road-side setback = max(base, RATIO * (h - BASE_HEIGHT_M)), h = floor top in m.
-  SKY_PLANE_RATIO: 1.0,
-  SKY_PLANE_BASE_HEIGHT_M: 10,
-  // ASSUMED: building height cap (m).
+  // ASSUMED: building height cap (m). No VERIFIED row in sources/rules.md.
   HEIGHT_CAP_M: 80,
   // ASSUMED: floor-to-floor height (m), a design default and not a legal value.
   FLOOR_TO_FLOOR_M: 3.2,

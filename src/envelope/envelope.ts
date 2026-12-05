@@ -3,7 +3,7 @@ import { setbackFootprint, type FootprintPolygon } from "../geometry/footprint";
 import { RULES } from "../rules/table";
 import { appendPrism, type Mesh } from "./mesh";
 
-// All numbers below are ASSUMED placeholders (see ASSUMED_RULES in src/rules/table.ts), not legal values.
+// Road and sky-plane setbacks are VERIFIED (sources/rules.md F02–F05, K01). Height cap and floor height stay ASSUMED (src/rules/table.ts).
 export type AssumedRules = typeof RULES;
 export type RuleId = "FAR" | "HEIGHT_CAP" | "ROAD_SETBACK" | "SKY_PLANE" | "SIDE_REAR_SETBACK";
 export type BuildingType = "condo" | "office";
@@ -38,22 +38,27 @@ export type EnvelopeResult = {
   mesh: Mesh;
 };
 
-// Road-edge base setback from the road width (ASSUMED table).
-export function roadBaseSetback(widthM: number, rules: AssumedRules): number {
-  const row = rules.ROAD_SETBACK_BY_WIDTH.find((r) => widthM <= r.maxWidthM);
-  if (!row) throw new Error(`no road setback for width ${widthM}`);
-  return row.setbackM;
+// Road-edge base setback from the road boundary at floor top height hM (VERIFIED F02–F05).
+// Treats the building as listed (> 8 m), which every envelope with 3+ floors is.
+// shortcut: high-rise (F05) is tested per floor top, like S03; upgrade to whole-building height classification.
+export function roadBaseSetback(widthM: number, hM: number, rules: AssumedRules): number {
+  let base: number;
+  if (widthM < 10) base = Math.max(0, rules.ROAD_CENTRE_LT10_M - widthM / 2);
+  else if (widthM <= 20) base = rules.ROAD_10_20_FRACTION * widthM;
+  else base = rules.ROAD_GT20_M;
+  if (hM >= rules.HIGH_RISE_HEIGHT_M) base = Math.max(base, rules.ROAD_HIGHRISE_M);
+  return base;
 }
 
-// Sky-plane setback at floor top height h (ASSUMED ratio and base height).
-export function skyPlaneSetback(hM: number, rules: AssumedRules): number {
-  return Math.max(0, rules.SKY_PLANE_RATIO * (hM - rules.SKY_PLANE_BASE_HEIGHT_M));
+// Sky-plane setback at floor top height hM for a road of width W (VERIFIED K01): H ≤ 2 × (W + d), so d ≥ H / 2 − W.
+export function skyPlaneSetback(hM: number, widthM: number, rules: AssumedRules): number {
+  return Math.max(0, hM / rules.SKY_PLANE_RATIO - widthM);
 }
 
 // Road-side setback at floor top height hM: max(base by width, sky plane), with rule toggles applied.
 export function roadSideSetback(widthM: number, hM: number, rules: AssumedRules, disabled: ReadonlySet<RuleId> = new Set()): number {
-  const base = disabled.has("ROAD_SETBACK") ? 0 : roadBaseSetback(widthM, rules);
-  const sky = disabled.has("SKY_PLANE") ? 0 : skyPlaneSetback(hM, rules);
+  const base = disabled.has("ROAD_SETBACK") ? 0 : roadBaseSetback(widthM, hM, rules);
+  const sky = disabled.has("SKY_PLANE") ? 0 : skyPlaneSetback(hM, widthM, rules);
   return Math.max(base, sky);
 }
 

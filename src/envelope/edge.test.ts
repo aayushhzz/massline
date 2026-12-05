@@ -33,24 +33,29 @@ describe("edge cases: rectangles", () => {
 });
 
 describe("edge cases: tiny lot near 100 m² with a narrow soi", () => {
-  // 10 x 10 m (100 m²). Bottom edge is a 3 m soi, so road base 4 m (width ≤ 10 m). Road setback r = max(4, h − 10).
-  // Floors 0-1: s = 2 → x ∈ [2, 8], y ∈ [4, 8] → 24 m² each.
-  // Floors 2-3: s = 3 → x ∈ [3, 7], y ∈ [4, 7] → 12 m² each.
-  // Floor 4 (top 16): r = 6, s = 3 → y ∈ [6, 7] → 4 m². Floor 5 (top 19.2): r = 9.2 > 7 → empty.
-  // GFA = 24 + 24 + 12 + 12 + 4 = 76 m², 5 floors, ground footprint 24 m².
+  // 10 x 10 m (100 m²). Bottom edge is a road of width W. Road base (verified F02, listed building, W < 10):
+  // 6 − W/2 from the boundary. Sky plane (K01): h/2 − W. Road setback r = max(base, sky).
+  // 3 m soi: base 4.5. Floors 0-1: s = 2, r = 4.5 → x ∈ [2, 8], y ∈ [4.5, 8] → 21 m² each.
+  // Floors 2-3: s = 3, r = 4.5 → x ∈ [3, 7], y ∈ [4.5, 7] → 10 m² each.
+  // Floor 4 (top 16): r = max(4.5, 5) = 5 → 8 m². Floor 5 (top 19.2): r = 6.6 → y ∈ [6.6, 7] → 1.6 m².
+  // Floor 6 (top 22.4): r = 8.2 > 7 → empty.
+  // GFA = 21 + 21 + 10 + 10 + 8 + 1.6 = 71.6 m², 6 floors, ground footprint 21 m².
   const soi: RoadEdge[] = [{ edgeIndex: 0, widthM: 3 }];
-  it("3 m soi: 5 floors, GFA 76 m², ground footprint 24 m²", () => {
+  it("3 m soi: 6 floors, GFA 71.6 m², ground footprint 21 m²", () => {
     const e = envelope(rect(10, 10), soi, "condo", RULES);
-    expect(e.floors).toHaveLength(5);
-    expect(e.gfaM2).toBeCloseTo(76, 6);
-    expect(e.floors[0].areaM2).toBeCloseTo(24, 6);
+    expect(e.floors).toHaveLength(6);
+    expect(e.gfaM2).toBeCloseTo(71.6, 6);
+    expect(e.floors[0].areaM2).toBeCloseTo(21, 6);
   });
 
-  it("2 m and 4 m soi give the same result (both fall in the ≤ 10 m band)", () => {
-    for (const w of [2, 4]) {
-      const e = envelope(rect(10, 10), [{ edgeIndex: 0, widthM: w }], "condo", RULES);
-      expect(e.gfaM2).toBeCloseTo(76, 6);
-    }
+  // Base is 6 − W/2, so a narrower road sets back further. 2 m: base 5 → 56 m². 4 m: base 4 → 89.6 m².
+  it("2 m soi: 5 floors, GFA 56 m²; 4 m soi: 6 floors, GFA 89.6 m² (narrower road, bigger setback, less GFA)", () => {
+    const two = envelope(rect(10, 10), [{ edgeIndex: 0, widthM: 2 }], "condo", RULES);
+    expect(two.floors).toHaveLength(5);
+    expect(two.gfaM2).toBeCloseTo(56, 6);
+    const four = envelope(rect(10, 10), [{ edgeIndex: 0, widthM: 4 }], "condo", RULES);
+    expect(four.floors).toHaveLength(6);
+    expect(four.gfaM2).toBeCloseTo(89.6, 6);
   });
 });
 
