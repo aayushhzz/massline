@@ -1,0 +1,131 @@
+import { describe, it, expect } from "vitest";
+import { parseOverpass, toGeoJSON, fromGeoJSON, bboxAround, overpassQuery, loadSite, OSM_LEVEL_HEIGHT_M } from "./overpass";
+
+// Hand-written fixture in Overpass `out geom` shape. It is NOT real OSM data.
+const fixture = {
+  elements: [
+    {
+      type: "way",
+      tags: { building: "yes", height: "45 m" },
+      geometry: [{ lat: 13.738, lon: 100.56 }, { lat: 13.738, lon: 100.561 }, { lat: 13.739, lon: 100.561 }, { lat: 13.738, lon: 100.56 }],
+    },
+    {
+      type: "way",
+      tags: { building: "yes", "building:levels": "5" },
+      geometry: [{ lat: 13.74, lon: 100.56 }, { lat: 13.74, lon: 100.561 }, { lat: 13.741, lon: 100.561 }],
+    },
+    {
+      type: "way",
+      tags: { building: "yes" },
+      geometry: [{ lat: 13.742, lon: 100.56 }, { lat: 13.742, lon: 100.561 }, { lat: 13.743, lon: 100.561 }],
+    },
+    {
+      type: "way",
+      tags: { highway: "residential", name: "Soi Test", width: "8" },
+      geometry: [{ lat: 13.737, lon: 100.559 }, { lat: 13.737, lon: 100.562 }],
+    },
+    {
+      type: "way",
+      tags: { highway: "primary", lanes: "2" },
+      geometry: [{ lat: 13.736, lon: 100.559 }, { lat: 13.736, lon: 100.562 }],
+    },
+    { type: "node", tags: { amenity: "bench" } },
+  ],
+};
+
+describe("parseOverpass (fixture)", () => {
+  const data = parseOverpass(fixture);
+
+  it("uses the height tag when present", () => {
+    expect(data.buildings[0].heightM).toBe(45);
+    expect(data.buildings[0].heightSource).toBe("tag");
+  });
+
+  it("uses levels × 3.2 m when height is missing", () => {
+    expect(data.buildings[1].heightM).toBeCloseTo(5 * OSM_LEVEL_HEIGHT_M, 9);
+    expect(data.buildings[1].heightSource).toBe("levels");
+  });
+
+  it("falls back to an ASSUMED default height when neither is tagged, and says so", () => {
+    expect(data.buildings[2].heightSource).toBe("assumed");
+    expect(data.buildings[2].heightM).toBeCloseTo(3 * OSM_LEVEL_HEIGHT_M, 9);
+  });
+
+  it("reads road width from the width tag, or lanes × 3.5 m, and skips non-way elements", () => {
+    expect(data.buildings).toHaveLength(3);
+    expect(data.roads).toHaveLength(2);
+    expect(data.roads[0]).toMatchObject({ widthM: 8, widthSource: "tag", name: "Soi Test" });
+    expect(data.roads[1]).toMatchObject({ widthM: 7, widthSource: "lanes" });
+  });
+});
+
+describe("GeoJSON fallback round trip", () => {
+  it("toGeoJSON then fromGeoJSON keeps heights and widths", () => {
+    const data = parseOverpass(fixture);
+    const back = fromGeoJSON(JSON.parse(JSON.stringify(toGeoJSON(data))));
+    expect(back.buildings.map((b) => b.heightM)).toEqual(data.buildings.map((b) => b.heightM));
+    expect(back.roads.map((r) => r.widthM)).toEqual(data.roads.map((r) => r.widthM));
+  });
+});
+
+describe("query and bbox", () => {
+  const ring = [
+    { lon: 100.56, lat: 13.738 },
+    { lon: 100.561, lat: 13.738 },
+    { lon: 100.561, lat: 13.739 },
+  ];
+  it("bbox contains the plot with a margin", () => {
+    const b = bboxAround(ring, 150);
+    expect(b.south).toBeLessThan(13.738);
+    expect(b.north).toBeGreaterThan(13.739);
+    expect(b.west).toBeLessThan(100.56);
+    expect(b.east).toBeGreaterThan(100.561);
+  });
+  it("query asks for buildings and roads with geometry", () => {
+    const q = overpassQuery(bboxAround(ring));
+    expect(q).toContain('way["building"]');
+    expect(q).toContain('way["highway"');
+    expect(q).toContain("out geom tags;");
+  });
+});
+
+describe("loadSite: cache and fallback", () => {
+  const b = bboxAround([{ lon: 100.5, lat: 13.7 }, { lon: 100.501, lat: 13.701 }]);
+  const memStore = () => {
+    const m = new Map<string, string>();
+    return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v) };
+  };
+
+  it("fetches once, then serves the repeat from cache", async () => {
+    let calls = 0;
+    const fetchFn = (async () => {
+      calls++;
+      return new Response(JSON.stringify(fixture), { status: 200 });
+    }) as unknown as typeof fetch;
+    const storage = memStore();
+    const first = await loadSite(b, { fetch: fetchFn, storage });
+    expect(first.source).toBe("network");
+    expect(calls).toBe(1);
+    const second = await loadSite(b, { fetch: fetchFn, storage });
+    expect(second.source).toBe("memory");
+    expect(calls).toBe(1);
+  });
+
+  it("uses the offline fallback when Overpass fails", async () => {
+    const fallback = toGeoJSON(parseOverpass(fixture));
+    const fetchFn = (async (url: string) => {
+      if (String(url).includes("overpass")) throw new TypeError("offline");
+      return new Response(JSON.stringify(fallback), { status: 200 });
+    }) as unknown as typeof fetch;
+    const r = await loadSite(bboxAround([{ lon: 100.6, lat: 13.6 }, { lon: 100.601, lat: 13.601 }]), { fetch: fetchFn, storage: null });
+    expect(r.source).toBe("fallback");
+    expect(r.data.buildings).toHaveLength(3);
+  });
+
+  it("reports a clear error when both Overpass and the fallback are unavailable", async () => {
+    const fetchFn = (async () => {
+      throw new TypeError("offline");
+    }) as unknown as typeof fetch;
+    await expect(loadSite(bboxAround([{ lon: 100.7, lat: 13.5 }, { lon: 100.701, lat: 13.501 }]), { fetch: fetchFn, storage: null })).rejects.toThrow(/no offline fallback|offline/);
+  });
+});
