@@ -125,6 +125,12 @@ export function fromGeoJSON(gj: unknown): SiteData {
   return data;
 }
 
+// Call fetch with the global object as `this`. Calling `deps.fetch(...)` passes `deps` as `this`,
+// and browsers then throw "Illegal invocation".
+function callFetch(f: typeof fetch, input: string, init?: RequestInit): Promise<Response> {
+  return f.call(globalThis, input, init);
+}
+
 export type Storage = Pick<globalThis.Storage, "getItem" | "setItem">;
 const memory = new Map<string, SiteData>();
 
@@ -149,7 +155,7 @@ export async function loadSite(
     // unreadable cache: fall through to the network
   }
   try {
-    const res = await deps.fetch(OVERPASS_URL, {
+    const res = await callFetch(deps.fetch, OVERPASS_URL, {
       method: "POST",
       body: new URLSearchParams({ data: overpassQuery(b) }),
     });
@@ -163,7 +169,7 @@ export async function loadSite(
     }
     return { data, source: "network" };
   } catch {
-    const res = await deps.fetch(deps.fallbackUrl ?? FALLBACK_URL);
+    const res = await callFetch(deps.fetch, deps.fallbackUrl ?? FALLBACK_URL);
     if (!res.ok) throw new Error("No site data: Overpass unreachable and no offline fallback");
     return { data: fromGeoJSON(await res.json()), source: "fallback" };
   }

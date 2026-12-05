@@ -89,6 +89,23 @@ describe("query and bbox", () => {
   });
 });
 
+describe("loadSite: fetch is called as a plain function (browser 'Illegal invocation' regression)", () => {
+  it("Overpass request goes through fetch with the global object as this", async () => {
+    // Mock that behaves like the browser: it throws unless `this` is the global object.
+    let calls = 0;
+    const strictFetch = function (this: unknown) {
+      calls++;
+      if (this !== globalThis) throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+      return Promise.resolve(new Response(JSON.stringify(fixture), { status: 200 }));
+    };
+    const b = bboxAround([{ lon: 100.8, lat: 13.8 }, { lon: 100.801, lat: 13.801 }]);
+    const r = await loadSite(b, { fetch: strictFetch as unknown as typeof fetch, storage: null });
+    expect(r.source).toBe("network");
+    expect(r.data.buildings).toHaveLength(3);
+    expect(calls).toBe(1);
+  });
+});
+
 describe("loadSite: cache and fallback", () => {
   const b = bboxAround([{ lon: 100.5, lat: 13.7 }, { lon: 100.501, lat: 13.701 }]);
   const memStore = () => {
