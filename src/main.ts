@@ -3,7 +3,17 @@ import { Map as MaplibreMap, type GeoJSONSource, type MapMouseEvent } from "mapl
 import "maplibre-gl/dist/maplibre-gl.css";
 import type { FeatureCollection, Feature, Polygon, LineString, Point } from "geojson";
 import { ASSUMED_RULES } from "./rules/table";
-import { envelope, type EnvelopeResult } from "./envelope/envelope";
+import { type EnvelopeResult, type BuildingType, type RuleId } from "./envelope/envelope";
+import { generateDesigns, type Design } from "./designs/designs";
+
+const RULE_IDS: RuleId[] = ["FAR", "HEIGHT_CAP", "ROAD_SETBACK", "SKY_PLANE", "SIDE_REAR_SETBACK"];
+const RULE_LABEL: Record<RuleId, string> = {
+  FAR: "Floor area ratio (FAR)",
+  HEIGHT_CAP: "Height cap",
+  ROAD_SETBACK: "Road setback (by width)",
+  SKY_PLANE: "Sky plane (road side)",
+  SIDE_REAR_SETBACK: "Side and rear setback",
+};
 import { lonLatToUtm47N, utm47NToLonLat } from "./geometry/projection";
 import { initModel, addVertex, moveVertex, toggleRoad, setRoadWidth, roadsFor, setMode, DEFAULT_ROAD_WIDTH_M, ROAD_WIDTH_RANGE_M, type LL, type Model } from "./state/model";
 import { bboxAround, bboxKey, loadSite, toGeoJSON, type BBox, type SiteData } from "./site/overpass";
@@ -14,6 +24,10 @@ const EXAMPLE_PLOT_M = { w: 36, h: 28 }; // ASSUMED example, not a real plot
 
 let model: Model = initModel();
 let envResult: EnvelopeResult | null = null;
+let designs: Design[] = [];
+let buildingType: BuildingType = "condo";
+const disabledRules = new Set<RuleId>();
+let showDesign: "envelope" | "A" | "B" = "envelope";
 let recomputeMs = 0;
 let site: SiteData | null = null;
 let siteBox: BBox | null = null;
@@ -92,6 +106,27 @@ function siteRoadsFC(d: SiteData): FeatureCollection {
   };
 }
 
+// Selected design as solid extrusions, one feature per plate.
+function designFC(all: Design[], show: "envelope" | "A" | "B"): FeatureCollection {
+  if (show === "envelope") return empty();
+  const d = all.find((x) => x.id === show);
+  if (!d) return empty();
+  const features: Feature<Polygon>[] = [];
+  for (const f of d.floors) {
+    for (const p of f.plate) {
+      features.push({
+        type: "Feature",
+        properties: { id: d.id, base: f.zBottomM, top: f.zTopM },
+        geometry: {
+          type: "Polygon",
+          coordinates: [p.outer, ...p.holes].map((r) => [...ringToLL(r), ringToLL(r)[0]].map((q) => [q.lon, q.lat])),
+        },
+      });
+    }
+  }
+  return { type: "FeatureCollection", features };
+}
+
 function pointsFC(draft: LL[]): FeatureCollection<Point> {
   return {
     type: "FeatureCollection",
@@ -158,16 +193,21 @@ function render() {
     const ring = model.valid.ring;
     const metres = ring.map((p) => lonLatToUtm47N(p));
     const roads = roadsFor(model);
-    envResult = envelope(metres, roads, "condo", ASSUMED_RULES);
+    const gen = generateDesigns(metres, roads, buildingType, ASSUMED_RULES, disabledRules);
+    envResult = gen.envelope;
+    designs = gen.designs;
     recomputeMs = performance.now() - t0;
     setData("envelope", envelopeFC(envResult));
+    setData("design", designFC(designs, showDesign));
     setData("plot", { type: "FeatureCollection", features: [{ type: "Feature", properties: {}, geometry: { type: "Polygon", coordinates: [polyCoords(ring)] } }] });
     setData("road-lines", roadLinesFC(ring, model.roads));
     ensureSite(ring);
   } else {
     envResult = null;
+    designs = [];
     recomputeMs = 0;
     setData("envelope", empty());
+    setData("design", empty());
     setData("plot", empty());
     setData("road-lines", empty());
   }
@@ -178,6 +218,22 @@ function render() {
 }
 
 // ---------- panel ----------
+const designHtml = (d: Design) => `
+  <div class="design ${d.pass ? "pass" : "fail"}">
+    <h3>${d.id}: ${d.name} <span class="verdict">${d.pass ? "PASS" : "FAIL"}</span></h3>
+    <dl>
+      <dt>Floors</dt><dd>${d.floors.length}</dd>
+      <dt>GFA per floor</dt><dd>${d.floors.map((f) => fmt(f.areaM2)).join(", ") || "none"} m²</dd>
+      <dt>GFA total</dt><dd>${fmt(d.gfaM2)} m²</dd>
+      <dt>Footprint</dt><dd>${fmt(d.footprintM2)} m²</dd>
+      <dt>Open space</dt><dd>${fmt(d.openSpacePct)}%</dd>
+      <dt>FAR used</dt><dd>${d.farUsed.toFixed(2)}</dd>
+    </dl>
+    <ul class="checks">${d.checklist
+      .map((c) => `<li class="${c.pass === null ? "skip" : c.pass ? "ok" : "bad"}"><strong>${c.rule}</strong>: ${c.pass === null ? "rule off" : c.pass ? "pass" : "FAIL"}<br>required ${c.required}; actual ${c.actual}<br><span class="muted small">${c.source}</span></li>`)
+      .join("")}</ul>
+  </div>`;
+
 function renderPanel() {
   const panel = $("panel");
   const v = model.valid;
@@ -232,12 +288,47 @@ function renderPanel() {
       <p class="muted small">Rules in use (all ASSUMED placeholders, not legal values): FAR ${ASSUMED_RULES.FAR}; road setback ${ASSUMED_RULES.ROAD_SETBACK_BY_WIDTH[0].setbackM} m (≤10 m) / ${ASSUMED_RULES.ROAD_SETBACK_BY_WIDTH[1].setbackM} m; side/rear ${ASSUMED_RULES.SIDE_REAR_SETBACK_OPEN_M} m (open) / ${ASSUMED_RULES.SIDE_REAR_SETBACK_SOLID_M} m (solid); sky plane ${ASSUMED_RULES.SKY_PLANE_RATIO} × (h − ${ASSUMED_RULES.SKY_PLANE_BASE_HEIGHT_M} m); height cap ${ASSUMED_RULES.HEIGHT_CAP_M} m; floor-to-floor ${ASSUMED_RULES.FLOOR_TO_FLOOR_M} m.</p>
     </section>
     <section>
+      <h2>Rules <span class="tag">ASSUMED</span></h2>
+      <label class="row">Building type
+        <select id="btype">
+          <option value="condo"${buildingType === "condo" ? " selected" : ""}>Condo (open walls, 2 m side)</option>
+          <option value="office"${buildingType === "office" ? " selected" : ""}>Office (solid walls, 1 m side)</option>
+        </select>
+      </label>
+      ${RULE_IDS.map((r) => `<label class="row"><input type="checkbox" data-rule="${r}" ${disabledRules.has(r) ? "" : "checked"}> ${RULE_LABEL[r]}</label>`).join("")}
+      <p class="muted small">Unticking a rule removes it from the envelope and both designs.</p>
+    </section>
+    <section>
+      <h2>Designs <span class="tag">ASSUMED sizes</span></h2>
+      <div class="btns">
+        <button id="show-env" class="${showDesign === "envelope" ? "on" : ""}">Envelope only</button>
+        <button id="show-A" class="${showDesign === "A" ? "on" : ""}">Show A</button>
+        <button id="show-B" class="${showDesign === "B" ? "on" : ""}">Show B</button>
+      </div>
+      ${designs.length ? designs.map(designHtml).join("") : `<p class="muted">Designs appear once the plot is valid.</p>`}
+    </section>
+    <section>
       <h2>Site context <span class="tag">OSM</span></h2>
       <p>${siteStatus}</p>
       <div class="btns"><button id="export-site" ${site ? "" : "disabled"}>Export site as fallback GeoJSON</button></div>
       <p class="muted small">Save the download as public/site-fallback.geojson to ship it as the offline fallback.</p>
     </section>`;
   $("export-site").onclick = () => exportSite();
+  panel.querySelectorAll<HTMLInputElement>("input[data-rule]").forEach((cb) => {
+    cb.onchange = () => {
+      const r = cb.dataset.rule as RuleId;
+      if (cb.checked) disabledRules.delete(r);
+      else disabledRules.add(r);
+      render();
+    };
+  });
+  (document.getElementById("btype") as HTMLSelectElement).onchange = (e) => {
+    buildingType = (e.target as HTMLSelectElement).value as BuildingType;
+    render();
+  };
+  $("show-env").onclick = () => { showDesign = "envelope"; render(); };
+  $("show-A").onclick = () => { showDesign = "A"; render(); };
+  $("show-B").onclick = () => { showDesign = "B"; render(); };
 
   $("mode-draw").onclick = () => { model = setMode(model, "draw"); render(); };
   $("mode-edit").onclick = () => { model = setMode(model, "edit"); render(); };
@@ -305,6 +396,14 @@ map.on("load", () => {
   map.addSource("site-buildings", { type: "geojson", data: empty() });
   map.addSource("envelope", { type: "geojson", data: empty() });
   map.addSource("plot", { type: "geojson", data: empty() });
+  map.addSource("design", { type: "geojson", data: empty() });
+  map.addLayer({
+    id: "design", type: "fill-extrusion", source: "design",
+    paint: {
+      "fill-extrusion-color": ["case", ["==", ["get", "id"], "A"], "#2e8b57", "#d98c2b"],
+      "fill-extrusion-height": ["get", "top"], "fill-extrusion-base": ["get", "base"], "fill-extrusion-opacity": 0.85,
+    },
+  });
   map.addSource("road-lines", { type: "geojson", data: empty() });
   map.addSource("plot-points", { type: "geojson", data: empty() });
   map.addSource("road-mids", { type: "geojson", data: empty() });

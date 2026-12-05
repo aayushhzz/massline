@@ -49,3 +49,5 @@ One line per entry. Update after every unit. Write here before acting on any dec
 - checks.sh (RUN_ID=cp3): test, typecheck, build PASS.
 - Not done: site-fallback.geojson not baked (no Overpass from shell). Run the app online, click Export site, save to public/site-fallback.geojson.
 - Not done: zone-inside check and "outside modelled zone" warning (zone pick open). Touch input not tested.
+
+- escalate b1ef23e2-7fde-4543-b5b0-fafd6fed67b6: E=1` environment variable to display a backtrace Please report this issue at: https://github.com/rolldown/rolldown/issues/new?template=panic_report.yml ✗ Build failed in 53ms error during build: [Formatting argument out of range Error: Formatting argument out of range] { code: 'GenericFailure' }

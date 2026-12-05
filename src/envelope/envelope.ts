@@ -6,7 +6,7 @@ import { appendPrism, type Mesh } from "./mesh";
 // All numbers below are ASSUMED placeholders (see ASSUMED_RULES in src/rules/table.ts), not legal values.
 export type AssumedRules = typeof ASSUMED_RULES;
 export type RuleId = "FAR" | "HEIGHT_CAP" | "ROAD_SETBACK" | "SKY_PLANE" | "SIDE_REAR_SETBACK";
-export type BuildingType = "condo";
+export type BuildingType = "condo" | "office";
 export type RoadEdge = { edgeIndex: number; widthM: number };
 
 // Named constants (not rule values): these bound the search and the input check.
@@ -14,7 +14,8 @@ export const MAX_SEARCH_HEIGHT_M = 200; // upper bound used only when the height
 export const ROAD_WIDTH_RANGE_M = { min: 2, max: 60 }; // SPEC §4 road width validation
 
 // Whether a building type has openings on its side walls. Selects the side/rear setback.
-const HAS_OPENINGS: Record<BuildingType, boolean> = { condo: true };
+// ASSUMED: office is treated as a solid side wall (1 m setback), condo has openings (2 m). Not a legal split.
+const HAS_OPENINGS: Record<BuildingType, boolean> = { condo: true, office: false };
 
 export type Floor = {
   index: number;
@@ -42,6 +43,13 @@ export function roadBaseSetback(widthM: number, rules: AssumedRules): number {
 // Sky-plane setback at floor top height h (ASSUMED ratio and base height).
 export function skyPlaneSetback(hM: number, rules: AssumedRules): number {
   return Math.max(0, rules.SKY_PLANE_RATIO * (hM - rules.SKY_PLANE_BASE_HEIGHT_M));
+}
+
+// Road-side setback at floor top height hM: max(base by width, sky plane), with rule toggles applied.
+export function roadSideSetback(widthM: number, hM: number, rules: AssumedRules, disabled: ReadonlySet<RuleId> = new Set()): number {
+  const base = disabled.has("ROAD_SETBACK") ? 0 : roadBaseSetback(widthM, rules);
+  const sky = disabled.has("SKY_PLANE") ? 0 : skyPlaneSetback(hM, rules);
+  return Math.max(base, sky);
 }
 
 // Full envelope: stacks per-floor setback footprints up to the height cap and FAR budget.
@@ -77,9 +85,7 @@ export function envelope(
     Array.from({ length: n }, (_, i) => {
       const width = roadByEdge.get(i);
       if (width === undefined) return disabled.has("SIDE_REAR_SETBACK") ? 0 : sideSetback;
-      const base = disabled.has("ROAD_SETBACK") ? 0 : roadBaseSetback(width, rules);
-      const sky = disabled.has("SKY_PLANE") ? 0 : skyPlaneSetback(topM, rules);
-      return Math.max(base, sky);
+      return roadSideSetback(width, topM, rules, disabled);
     });
 
   const floors: Floor[] = [];
