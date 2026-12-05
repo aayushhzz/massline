@@ -39,3 +39,13 @@ One line per entry. Update after every unit. Write here before acting on any dec
 - Finding: height cap does not bind on the test plot because FAR and sky plane stop the stack first. The A3 height check uses a variant with FAR and sky plane off.
 - Tolerance: disc corners are 32-gons (about 0.01 m² each), so two volume asserts use ±0.5 m³. Spec allows ±0.5 m².
 - Not done: no 3D view, no map UI. Mesh is a flat position/index array.
+
+- escalate b1ef23e2-7fde-4543-b5b0-fafd6fed67b6: .buildApp (file:///Users/aayush/Desktop/Projects/general-machines-assignment/node_modules/vite/dist/node/chunks/node.js:35677:153) at async CAC.<anonymous> (file:///Users/aayush/Desktop/Projects/general-machines-assignment/node_modules/vite/dist/node/cli.js:1032:3) { errors: [Getter/Setter] }
+
+## 2026-12-05 (CP3 map and site)
+- unit cp3 state: src/state/validate.ts (A9 pure check: self-intersection, area 100–50,000 m²) and src/state/model.ts (draft, last valid plot, road widths). Tests green.
+- unit cp3 site: src/site/overpass.ts (query, parse, heights levels×3.2, widths, cache, fallback loader) and src/site/match.ts (road prefill). Tests green. Fixture data is hand-written, not OSM.
+- unit cp3 map: src/main.ts and index.html (MapLibre 6.21, plot draw/drag, road edges, envelope and OSM in one scene, ASSUMED banner, live updates). Typecheck and build green.
+- checks.sh (RUN_ID=cp3): test, typecheck, build PASS.
+- Not done: site-fallback.geojson not baked (no Overpass from shell). Run the app online, click Export site, save to public/site-fallback.geojson.
+- Not done: zone-inside check and "outside modelled zone" warning (zone pick open). Touch input not tested.
