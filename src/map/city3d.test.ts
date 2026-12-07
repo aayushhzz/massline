@@ -117,4 +117,12 @@ describe("city3d polygon 3D scene", () => {
     const rUpperArea = polyArea(rUpper!.geometry.coordinates[0].slice(0, -1).map(([lon, lat]) => lonLatToUtm47N({ lon, lat })));
     expect(rUpperArea).toBeGreaterThan(uArea);
   });
+
+  it("randomizes procedural city by seed while staying deterministic for the same seed", () => {
+    const a1 = buildCityScene({ site: null, plotRing: null, center: CENTER, seed: 101 });
+    const a2 = buildCityScene({ site: null, plotRing: null, center: CENTER, seed: 101 });
+    const b1 = buildCityScene({ site: null, plotRing: null, center: CENTER, seed: 202 });
+    expect(a1.buildings.features).toEqual(a2.buildings.features);
+    expect(a1.buildings.features).not.toEqual(b1.buildings.features);
+  });
 });

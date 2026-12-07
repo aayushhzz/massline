@@ -9,7 +9,7 @@ import type { FeatureCollection, Feature, Polygon, LineString, Point } from "geo
 import { RULES } from "./rules/table";
 import { type EnvelopeResult, type BuildingType, type RuleId, roadBaseSetback, sideSetbackAt } from "./envelope/envelope";
 import { setSourceData, type SourceLike } from "./map/source";
-import { buildCityScene, buildDesignScene, buildTrafficFC, type TrafficAgent } from "./map/city3d";
+import { buildCityScene, buildDesignScene, type TrafficAgent } from "./map/city3d";
 import { createStylized3DLayer, TIME_PRESETS, type LookMode, type TimeOfDay } from "./map/stylized3d";
 import { generateDesigns, type Design } from "./designs/designs";
 
@@ -66,10 +66,13 @@ let tourTimers: number[] = [];
 let tourRaf: number | null = null;
 let trafficAgents: TrafficAgent[] = [];
 let trafficStarted = false;
+// Randomized once per browser session; surrounding city stays static across all plot/rule edits.
+const SESSION_CITY_SEED = Math.floor(Math.random() * 1_000_000) + 1;
+let cityBuiltWithSite = false;
 
 const map = new MaplibreMap({
   container: "map",
-  style: { version: 8, sources: {}, layers: [{ id: "bg", type: "background", paint: { "background-color": "#7db850" } }] },
+  style: { version: 8, sources: {}, layers: [{ id: "bg", type: "background", paint: { "background-color": TIME_PRESETS.day.bgColor } }] },
   center: [CENTER.lon, CENTER.lat],
   zoom: IS_TEST ? 16.5 : AERIAL_VIEW.zoom,
   pitch: IS_TEST ? 55 : AERIAL_VIEW.pitch,
@@ -175,16 +178,16 @@ function playAerialFlyIn(target: LL = plotCenter()) {
   tourTimers.push(tid);
 }
 
-// Live animated 3D city traffic loop (throttled ~16fps for smooth motion + low CPU).
+// Live animated 3D city traffic loop (zero-allocation InstancedMesh matrix updates at ~30fps).
 function startTrafficLoop() {
   if (trafficStarted || IS_TEST) return;
   trafficStarted = true;
   const t0 = performance.now();
   let lastUpdate = 0;
   function tick(now: number) {
-    if (mapReady && trafficAgents.length > 0 && now - lastUpdate >= 60) {
+    if (mapReady && trafficAgents.length > 0 && now - lastUpdate >= 33) {
       lastUpdate = now;
-      setData("site-vehicles", buildTrafficFC(trafficAgents, (now - t0) / 1000));
+      stylized3D.updateTraffic((now - t0) / 1000);
     }
     requestAnimationFrame(tick);
   }
@@ -225,10 +228,17 @@ function envelopeFC(e: EnvelopeResult): FeatureCollection {
   return { type: "FeatureCollection", features };
 }
 
-// Render the polygon 3D city surroundings (OSM when available, procedural city fallback otherwise),
-// following the same active Bangkok Zone ย.9 rules as the subject building.
-function renderCityContext() {
-  const scene = buildCityScene({ site, plotRing: model.valid?.ring ?? null, center: CENTER, buildingType, disabledRules });
+// Build the surrounding 3D city once per session (randomized at start with SESSION_CITY_SEED,
+// then kept completely static regardless of plot, rule, or design changes).
+function buildStaticCityContext() {
+  const scene = buildCityScene({
+    site,
+    plotRing: null,
+    center: CENTER,
+    buildingType: "condo",
+    disabledRules: new Set(),
+    seed: SESSION_CITY_SEED,
+  });
   trafficAgents = scene.traffic;
   setData("site-grass", scene.grass);
   setData("site-roads", scene.roads);
@@ -237,7 +247,16 @@ function renderCityContext() {
   setData("site-trees", scene.trees);
   setData("site-props", scene.props);
   setData("site-vehicles", scene.vehicles);
-  stylized3D.setCityBuildings(scene.buildings, plotCenter());
+  stylized3D.setCityBuildings(scene.buildings, CENTER);
+  stylized3D.setUrbanEnvironment({
+    roads: scene.roads,
+    crosswalks: scene.crosswalks,
+    grass: scene.grass,
+    trees: scene.trees,
+    plotTrees: { type: "FeatureCollection", features: [] },
+    traffic: scene.traffic,
+    focusLL: CENTER,
+  });
 }
 
 function pointsFC(draft: LL[]): FeatureCollection<Point> {
@@ -286,13 +305,15 @@ function ensureSite(ring: LL[]) {
       site = res.data;
       const srcName: Record<string, string> = { network: "live Overpass", cache: "cached", memory: "cached", fallback: "offline fallback" };
       siteStatus = `${res.data.buildings.length} buildings, ${res.data.roads.length} roads (${srcName[res.source]}).`;
-      renderCityContext();
+      if (!cityBuiltWithSite) {
+        cityBuiltWithSite = true;
+        buildStaticCityContext();
+      }
       renderPanel();
     })
     .catch((err: Error) => {
       site = null;
       siteStatus = err.message;
-      renderCityContext();
       renderPanel();
     });
 }
@@ -315,10 +336,10 @@ function render() {
     const designScene = buildDesignScene(selected, ring);
     setData("design", designScene.extrusions);
     stylized3D.setDesign(designScene.extrusions);
+    stylized3D.setPlotTrees(designScene.plotTrees);
     setData("plot-trees", designScene.plotTrees);
     setData("plot", { type: "FeatureCollection", features: [{ type: "Feature", properties: {}, geometry: { type: "Polygon", coordinates: [polyCoords(ring)] } }] });
     setData("road-lines", roadLinesFC(ring, model.roads));
-    renderCityContext();
     ensureSite(ring);
   } else {
     envResult = null;
@@ -328,10 +349,10 @@ function render() {
     setData("design", empty());
     stylized3D.setEnvelope(empty());
     stylized3D.setDesign(empty());
+    stylized3D.setPlotTrees({ type: "FeatureCollection", features: [] });
     setData("plot-trees", empty());
     setData("plot", empty());
     setData("road-lines", empty());
-    renderCityContext();
   }
   setData("plot-points", pointsFC(model.draft));
   setData("road-mids", edgeMidsFC(model.valid?.ring, model.roads));
@@ -528,7 +549,7 @@ function renderPanel() {
   $("mode-edit").onclick = () => { model = setMode(model, "edit"); render(); };
   $("example").onclick = () => { loadExample(); };
   $("fly-in").onclick = () => { playAerialFlyIn(); };
-  $("clear").onclick = () => { model = initModel(); prefillSource = {}; site = null; siteBox = null; siteStatus = "Draw a plot to load site context."; render(); };
+  $("clear").onclick = () => { model = initModel(); prefillSource = {}; render(); };
   panel.querySelectorAll<HTMLInputElement>("input[data-edge]").forEach((input) => {
     const applyWidth = () => {
       const idx = Number(input.dataset.edge);
@@ -611,15 +632,8 @@ function prefillFromOsm(edge: number) {
 }
 
 map.on("load", () => {
-  map.setLight({ anchor: "map", color: "#fff6e5", intensity: 0.55, position: [1.35, 205, 40] });
-  map.setSky({
-    "sky-color": "#6ec1f0",
-    "horizon-color": "#d8eefc",
-    "fog-color": "#cfe7f5",
-    "sky-horizon-blend": 0.45,
-    "horizon-fog-blend": 0.65,
-    "fog-ground-blend": 0.55,
-  });
+  map.setLight({ anchor: "map", ...TIME_PRESETS.day.mapLight });
+  map.setSky(TIME_PRESETS.day.sky);
 
   map.addSource("site-grass", { type: "geojson", data: empty() });
   map.addSource("site-roads", { type: "geojson", data: empty() });
@@ -636,140 +650,27 @@ map.on("load", () => {
   map.addSource("plot-points", { type: "geojson", data: empty() });
   map.addSource("road-mids", { type: "geojson", data: empty() });
 
-  // 1. Grass, parks, and landscaped plot ground (low 3D turf pad)
-  map.addLayer({
-    id: "site-grass", type: "fill-extrusion", source: "site-grass",
-    paint: {
-      "fill-extrusion-color": ["get", "color"],
-      "fill-extrusion-height": ["get", "top"],
-      "fill-extrusion-base": ["get", "base"],
-      "fill-extrusion-opacity": 0.92,
-    },
-  });
+  // Hidden GeoJSON backing layers (rendered in photorealistic PBR by Three.js custom layer)
+  map.addLayer({ id: "site-grass", type: "fill-extrusion", source: "site-grass", layout: { visibility: "none" } });
+  map.addLayer({ id: "site-roads-casing", type: "line", source: "site-roads", layout: { visibility: "none" } });
+  map.addLayer({ id: "site-roads", type: "line", source: "site-roads", layout: { visibility: "none" } });
+  map.addLayer({ id: "site-roads-centerline", type: "line", source: "site-roads", layout: { visibility: "none" } });
+  map.addLayer({ id: "site-crosswalks", type: "fill-extrusion", source: "site-crosswalks", layout: { visibility: "none" } });
+  map.addLayer({ id: "site-vehicles", type: "fill-extrusion", source: "site-vehicles", layout: { visibility: "none" } });
+  map.addLayer({ id: "site-buildings", type: "fill-extrusion", source: "site-buildings", layout: { visibility: "none" } });
+  map.addLayer({ id: "site-trees", type: "fill-extrusion", source: "site-trees", layout: { visibility: "none" } });
+  map.addLayer({ id: "site-props", type: "fill-extrusion", source: "site-props", layout: { visibility: "none" } });
+  map.addLayer({ id: "plot-trees", type: "fill-extrusion", source: "plot-trees", layout: { visibility: "none" } });
+  map.addLayer({ id: "design", type: "fill-extrusion", source: "design", layout: { visibility: "none" } });
+  map.addLayer({ id: "envelope", type: "fill-extrusion", source: "envelope", layout: { visibility: "none" } });
 
-  // 2. Multi-layer city roads: sidewalk curb casing, slate asphalt, dashed centerline
-  map.addLayer({
-    id: "site-roads-casing", type: "line", source: "site-roads",
-    layout: { "line-cap": "round", "line-join": "round" },
-    paint: {
-      "line-color": "#cfcac0",
-      "line-width": ["interpolate", ["exponential", 2], ["zoom"], 14, 2, 16.5, ["+", ["*", ["get", "widthM"], 1.35], 4], 19, ["+", ["*", ["get", "widthM"], 7.5], 18]],
-    },
-  });
-  map.addLayer({
-    id: "site-roads", type: "line", source: "site-roads",
-    layout: { "line-cap": "round", "line-join": "round" },
-    paint: {
-      "line-color": "#454952",
-      "line-width": ["interpolate", ["exponential", 2], ["zoom"], 14, 1.5, 16.5, ["*", ["get", "widthM"], 1.35], 19, ["*", ["get", "widthM"], 7.5]],
-    },
-  });
-  map.addLayer({
-    id: "site-roads-centerline", type: "line", source: "site-roads",
-    filter: [">=", ["get", "widthM"], 7],
-    paint: {
-      "line-color": "#ead68c",
-      "line-width": 1.2,
-      "line-dasharray": [2, 2.5],
-      "line-opacity": 0.75,
-    },
-  });
-  map.addLayer({
-    id: "site-crosswalks", type: "fill-extrusion", source: "site-crosswalks",
-    paint: {
-      "fill-extrusion-color": ["get", "color"],
-      "fill-extrusion-height": ["get", "top"],
-      "fill-extrusion-base": ["get", "base"],
-      "fill-extrusion-opacity": 0.92,
-    },
-  });
-  map.addLayer({
-    id: "site-vehicles", type: "fill-extrusion", source: "site-vehicles",
-    paint: {
-      "fill-extrusion-color": ["get", "color"],
-      "fill-extrusion-height": ["get", "top"],
-      "fill-extrusion-base": ["get", "base"],
-      "fill-extrusion-vertical-gradient": true,
-      "fill-extrusion-opacity": 0.98,
-    },
-  });
-
-  // 3. Plot boundary and selected road edge highlight
-  map.addLayer({ id: "plot-fill", type: "fill", source: "plot", paint: { "fill-color": "#c0392b", "fill-opacity": 0.14 } });
-  map.addLayer({ id: "plot-line", type: "line", source: "plot", paint: { "line-color": "#c0392b", "line-width": 2.2 } });
-  map.addLayer({ id: "road-lines", type: "line", source: "road-lines", paint: { "line-color": "#e67e22", "line-width": 5 } });
-
-  // 4. Surrounding city buildings (rendered by Three.js stylized-3d layer; keep MapLibre layer hidden as source)
-  map.addLayer({
-    id: "site-buildings", type: "fill-extrusion", source: "site-buildings",
-    layout: { visibility: "none" },
-    paint: {
-      "fill-extrusion-color": ["get", "color"],
-      "fill-extrusion-height": ["get", "top"],
-      "fill-extrusion-base": ["get", "base"],
-      "fill-extrusion-vertical-gradient": true,
-      "fill-extrusion-opacity": 0.94,
-    },
-  });
-
-  // 5. Polygon 3D low-poly trees (street trees, park trees, and plot courtyard trees)
-  map.addLayer({
-    id: "site-trees", type: "fill-extrusion", source: "site-trees",
-    paint: {
-      "fill-extrusion-color": ["get", "color"],
-      "fill-extrusion-height": ["get", "top"],
-      "fill-extrusion-base": ["get", "base"],
-      "fill-extrusion-vertical-gradient": true,
-      "fill-extrusion-opacity": 0.96,
-    },
-  });
-  map.addLayer({
-    id: "site-props", type: "fill-extrusion", source: "site-props",
-    paint: {
-      "fill-extrusion-color": ["get", "color"],
-      "fill-extrusion-height": ["get", "top"],
-      "fill-extrusion-base": ["get", "base"],
-      "fill-extrusion-vertical-gradient": true,
-      "fill-extrusion-opacity": 0.96,
-    },
-  });
-  map.addLayer({
-    id: "plot-trees", type: "fill-extrusion", source: "plot-trees",
-    paint: {
-      "fill-extrusion-color": ["get", "color"],
-      "fill-extrusion-height": ["get", "top"],
-      "fill-extrusion-base": ["get", "base"],
-      "fill-extrusion-vertical-gradient": true,
-      "fill-extrusion-opacity": 0.96,
-    },
-  });
-
-  // 6. Subject building (Design A / B) and Envelope (rendered by Three.js stylized-3d layer)
-  map.addLayer({
-    id: "design", type: "fill-extrusion", source: "design",
-    layout: { visibility: "none" },
-    paint: {
-      "fill-extrusion-color": ["get", "color"],
-      "fill-extrusion-height": ["get", "top"],
-      "fill-extrusion-base": ["get", "base"],
-      "fill-extrusion-vertical-gradient": true,
-      "fill-extrusion-opacity": 0.95,
-    },
-  });
-  map.addLayer({
-    id: "envelope", type: "fill-extrusion", source: "envelope",
-    layout: { visibility: "none" },
-    paint: {
-      "fill-extrusion-color": "#3b82c4",
-      "fill-extrusion-height": ["get", "top"],
-      "fill-extrusion-base": ["get", "base"],
-      "fill-extrusion-vertical-gradient": true,
-      "fill-extrusion-opacity": 0.42,
-    },
-  });
-
-  // 7. World Gacha-style Three.js custom layer (flat-shaded buildings + EdgesGeometry ink outlines + Day/Dusk/Night)
+  // Photorealistic Three.js PBR custom layer (buildings, ground, roads, sidewalks, trees, vehicles, shadows, haze)
   map.addLayer(stylized3D.layer);
+
+  // Interactive plot boundary, road edge highlight, and corner handles rendered cleanly on top
+  map.addLayer({ id: "plot-fill", type: "fill", source: "plot", paint: { "fill-color": "#c0392b", "fill-opacity": 0.14 } });
+  map.addLayer({ id: "plot-line", type: "line", source: "plot", paint: { "line-color": "#c0392b", "line-width": 2.4 } });
+  map.addLayer({ id: "road-lines", type: "line", source: "road-lines", paint: { "line-color": "#e67e22", "line-width": 5 } });
 
   map.addLayer({
     id: "road-mids", type: "circle", source: "road-mids", layout: { visibility: "none" },
@@ -780,6 +681,7 @@ map.on("load", () => {
     paint: { "circle-radius": 7, "circle-color": "#c0392b", "circle-stroke-color": "#fff", "circle-stroke-width": 2 },
   });
   mapReady = true;
+  buildStaticCityContext();
   render();
   startTrafficLoop();
   // Wire World Gacha-style look & lighting toolbar (Plain + Lines / Line Art / Plain, Day / Dusk / Night, Ink)

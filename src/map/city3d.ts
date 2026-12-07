@@ -51,8 +51,10 @@ const HIGHWAY_DEFAULT_WIDTH: Record<string, number> = {
   service: 5.5,
 };
 
+let activeSeed = 0;
+
 function hash2D(x: number, y: number): number {
-  const s = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
+  const s = Math.sin(x * 12.9898 + y * 78.233 + activeSeed * 37.719) * 43758.5453;
   return s - Math.floor(s);
 }
 
@@ -415,23 +417,32 @@ function buildRoadFeatures(roads: Road[]): FeatureCollection<LineString> {
   };
 }
 
-// Distant 360-degree skyline silhouette towers along the horizon (520m - 840m radius),
+// Distant 360-degree skyline & urban transition fabric along the horizon (440m - 960m radius),
 // capped by the same HEIGHT_CAP_M (80 m) and stepped at HIGH_RISE_HEIGHT_M (23 m) when active.
 function buildHorizonSkyline(centerPt: Pt, disabledRules: ReadonlySet<RuleId>): Feature<Polygon>[] {
   const features: Feature<Polygon>[] = [];
-  const count = 40;
+  const count = 160;
   const maxH = disabledRules.has("HEIGHT_CAP") ? MAX_SEARCH_HEIGHT_M : RULES.HEIGHT_CAP_M;
   const floorM = RULES.FLOOR_TO_FLOOR_M;
   for (let i = 0; i < count; i++) {
-    const ang = (i * 2 * Math.PI) / count + hash2D(i, 7.1) * 0.12;
-    const rad = 520 + hash2D(i * 1.9, 3.3) * 300;
+    const ringLayer = i % 3;
+    const ang = (i * 2 * Math.PI) / count + hash2D(i, 7.1) * 0.06;
+    const rad =
+      (ringLayer === 0 ? 440 : ringLayer === 1 ? 560 : 710) +
+      hash2D(i * 1.9, 3.3) * (ringLayer === 0 ? 110 : 210);
     const cx = centerPt.x + Math.cos(ang) * rad;
     const cy = centerPt.y + Math.sin(ang) * rad;
-    const w = 26 + hash2D(cx, cy) * 28;
-    const d = 22 + hash2D(cy, cx) * 24;
-    const rawH = 25.6 + Math.floor(hash2D(i * 3.7, rad) * 18) * floorM;
+    const w = 22 + hash2D(cx, cy) * 34;
+    const d = 18 + hash2D(cy, cx) * 28;
+    const rawH =
+      ringLayer === 0
+        ? 9.6 + Math.floor(hash2D(i * 3.7, rad) * 10) * floorM // mid-rise urban infill transition
+        : 22.4 + Math.floor(hash2D(i * 3.7, rad) * 19) * floorM; // skyline towers
     const h = Math.min(rawH, maxH);
-    const color = SKYLINE_COLORS[i % SKYLINE_COLORS.length];
+    const color =
+      ringLayer === 0 && i % 2 === 0
+        ? WARM_STUCCO_COLORS[i % WARM_STUCCO_COLORS.length]
+        : SKYLINE_COLORS[i % SKYLINE_COLORS.length];
     const body = orientedRect(cx, cy, w, d, ang);
     const podiumTop = Math.min(h, RULES.HIGH_RISE_HEIGHT_M);
     features.push({
@@ -878,35 +889,42 @@ export function buildCityScene(opts: {
   center: LL;
   buildingType?: BuildingType;
   disabledRules?: ReadonlySet<RuleId>;
+  seed?: number;
 }): CitySceneFCs {
-  const plotPts = opts.plotRing ? llToPtRing(opts.plotRing) : null;
-  const centerPt = plotPts ? polyCentroid(plotPts) : lonLatToUtm47N(opts.center);
-  const buildingType = opts.buildingType ?? "condo";
-  const disabledRules = opts.disabledRules ?? new Set<RuleId>();
+  const prevSeed = activeSeed;
+  activeSeed = opts.seed ?? 0;
+  try {
+    const plotPts = opts.plotRing ? llToPtRing(opts.plotRing) : null;
+    const centerPt = plotPts ? polyCentroid(plotPts) : lonLatToUtm47N(opts.center);
+    const buildingType = opts.buildingType ?? "condo";
+    const disabledRules = opts.disabledRules ?? new Set<RuleId>();
 
-  const data = buildMergedCityData(centerPt, plotPts, opts.site);
+    const data = buildMergedCityData(centerPt, plotPts, opts.site);
 
-  const buildingPolys = data.buildings.filter((b) => b.coords.length >= 3).map((b) => llToPtRing(b.coords));
-  const roadPolys = data.roads.map((r) => llToPtRing(r.coords));
-  const { grass, syntheticGreens } = buildGrassFeatures(data.greens ?? [], buildingPolys, roadPolys, centerPt, plotPts);
-  const allGreens = [...(data.greens ?? []), ...syntheticGreens];
+    const buildingPolys = data.buildings.filter((b) => b.coords.length >= 3).map((b) => llToPtRing(b.coords));
+    const roadPolys = data.roads.map((r) => llToPtRing(r.coords));
+    const { grass, syntheticGreens } = buildGrassFeatures(data.greens ?? [], buildingPolys, roadPolys, centerPt, plotPts);
+    const allGreens = [...(data.greens ?? []), ...syntheticGreens];
 
-  const explicitTrees = (data.trees ?? []).map((t) => ({ pt: lonLatToUtm47N(t.coord) }));
-  const { trees, bushes } = scatterTreesAndBushes(data.roads, allGreens, buildingPolys, centerPt, plotPts, explicitTrees);
-  const { traffic, crosswalks, streetlights } = buildRoadLifeFeatures(data.roads, centerPt, plotPts);
-  const cityBuildings = buildBuildingFeatures(data.buildings, data.roads, centerPt, buildingType, disabledRules);
-  const skyline = buildHorizonSkyline(centerPt, disabledRules);
+    const explicitTrees = (data.trees ?? []).map((t) => ({ pt: lonLatToUtm47N(t.coord) }));
+    const { trees, bushes } = scatterTreesAndBushes(data.roads, allGreens, buildingPolys, centerPt, plotPts, explicitTrees);
+    const { traffic, crosswalks, streetlights } = buildRoadLifeFeatures(data.roads, centerPt, plotPts);
+    const cityBuildings = buildBuildingFeatures(data.buildings, data.roads, centerPt, buildingType, disabledRules);
+    const skyline = buildHorizonSkyline(centerPt, disabledRules);
 
-  return {
-    buildings: { type: "FeatureCollection", features: [...cityBuildings.features, ...skyline] },
-    roads: buildRoadFeatures(data.roads),
-    grass,
-    trees: buildTreeFeatures(trees),
-    vehicles: buildTrafficFC(traffic, 0),
-    traffic,
-    crosswalks,
-    props: { type: "FeatureCollection", features: [...bushes.features, ...streetlights.features] },
-  };
+    return {
+      buildings: { type: "FeatureCollection", features: [...cityBuildings.features, ...skyline] },
+      roads: buildRoadFeatures(data.roads),
+      grass,
+      trees: buildTreeFeatures(trees),
+      vehicles: buildTrafficFC(traffic, 0),
+      traffic,
+      crosswalks,
+      props: { type: "FeatureCollection", features: [...bushes.features, ...streetlights.features] },
+    };
+  } finally {
+    activeSeed = prevSeed;
+  }
 }
 
 export function buildDesignScene(
