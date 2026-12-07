@@ -53,10 +53,10 @@ const TILE_GRID = tileGrid(CENTER);
 const TILE_CAP = 36; // most tiles kept at once, nearest the view first
 const LOAD_CONCURRENCY = 3; // Overpass is rate limited, so load a few tiles at a time
 const liveTiles = new Map<string, SiteData>();
-const loadingTiles = new Set<string>();
 const failedTiles = new Set<string>();
+// Loads in flight, each with its own cancel controller. A load whose tile leaves the view is cancelled.
+const inFlight = new Map<string, AbortController>();
 const loadQueue: TileId[] = [];
-let activeLoads = 0;
 let wantedTiles: TileId[] = [];
 let wantedKeys = new Set<string>();
 // Offline fallback: shown in tiles until live data arrives.
@@ -584,30 +584,27 @@ function updateSiteStatus() {
     buildings += d.buildings.length;
     roads += d.roads.length;
   }
-  const pending = loadQueue.length + activeLoads;
+  const pending = loadQueue.length + inFlight.size;
   siteStatus = `${buildings} buildings, ${roads} roads in ${loaded}/${wantedKeys.size} tiles${pending ? ` (loading ${pending})` : ""}${failedTiles.size ? `, ${failedTiles.size} failed` : ""}.`;
 }
 
 function pumpLoads() {
-  while (activeLoads < LOAD_CONCURRENCY && loadQueue.length) {
+  while (inFlight.size < LOAD_CONCURRENCY && loadQueue.length) {
     const t = loadQueue.shift()!;
     const k = tileKey(t);
-    if (!wantedKeys.has(k) || liveTiles.has(k)) {
-      loadingTiles.delete(k);
-      continue;
-    }
-    activeLoads++;
-    loadSite(tileBox(TILE_GRID, t))
+    if (!wantedKeys.has(k) || liveTiles.has(k) || inFlight.has(k)) continue;
+    const ctl = new AbortController();
+    inFlight.set(k, ctl);
+    loadSite(tileBox(TILE_GRID, t), { fetch: globalThis.fetch, signal: ctl.signal })
       .then((res) => {
         // Clip here: a tile keeps the elements whose centre lies in it, so neighbours never duplicate one.
-        if (wantedKeys.has(k)) liveTiles.set(k, clipToBox(res.data, tileBox(TILE_GRID, t)));
+        if (!ctl.signal.aborted && wantedKeys.has(k)) liveTiles.set(k, clipToBox(res.data, tileBox(TILE_GRID, t)));
       })
       .catch(() => {
-        failedTiles.add(k);
+        if (!ctl.signal.aborted) failedTiles.add(k);
       })
       .finally(() => {
-        loadingTiles.delete(k);
-        activeLoads--;
+        inFlight.delete(k);
         pumpLoads();
         updateSiteStatus();
         renderCityContext();
@@ -616,16 +613,18 @@ function pumpLoads() {
   }
 }
 
-// Recompute the wanted tiles for the current view, drop far tiles, and queue the missing ones.
+// Recompute the wanted tiles for the current view. Cancel loads for tiles that left it, then queue only the missing
+// tiles, nearest first. Loads for tiles still on screen keep running.
 function ensureTiles() {
   wantedTiles = viewTileIds();
   wantedKeys = new Set(wantedTiles.map(tileKey));
   for (const k of [...liveTiles.keys()]) if (!wantedKeys.has(k)) liveTiles.delete(k);
   for (const k of [...bakedTiles.keys()]) if (!wantedKeys.has(k)) bakedTiles.delete(k);
+  for (const [k, ctl] of inFlight) if (!wantedKeys.has(k)) ctl.abort();
+  loadQueue.length = 0;
   for (const t of wantedTiles) {
     const k = tileKey(t);
-    if (liveTiles.has(k) || loadingTiles.has(k) || failedTiles.has(k)) continue;
-    loadingTiles.add(k);
+    if (liveTiles.has(k) || inFlight.has(k) || failedTiles.has(k)) continue;
     loadQueue.push(t);
   }
   updateSiteStatus();

@@ -240,3 +240,14 @@ describe("loadFallbackSite: the global fetch is parsed once", () => {
     expect(calls).toBe(1);
   });
 });
+
+describe("loadSite: cancellation", () => {
+  it("a load cancelled before it starts makes no request", async () => {
+    let calls = 0;
+    const fetchFn = (async () => { calls++; return new Response("{}", { status: 200 }); }) as unknown as typeof fetch;
+    const ctl = new AbortController();
+    ctl.abort();
+    await expect(loadSite(bboxAround([{ lon: 100.4, lat: 13.4 }, { lon: 100.401, lat: 13.401 }]), { fetch: fetchFn, storage: null, signal: ctl.signal })).rejects.toThrow(/cancelled/);
+    expect(calls).toBe(0);
+  });
+});

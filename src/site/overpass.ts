@@ -341,7 +341,7 @@ export async function loadFallbackSite(
 // Storage and fetch are injected so the logic can be tested. Storage errors are ignored.
 export async function loadSite(
   b: BBox,
-  deps: { fetch: typeof fetch; storage?: Storage | null; fallbackUrl?: string } = { fetch },
+  deps: { fetch: typeof fetch; storage?: Storage | null; fallbackUrl?: string; signal?: AbortSignal } = { fetch },
 ): Promise<{ data: SiteData; source: "memory" | "cache" | "network" | "fallback" }> {
   const key = bboxKey(b);
   const hit = memory.get(key);
@@ -360,9 +360,12 @@ export async function loadSite(
   const queryBody = new URLSearchParams({ data: overpassQuery(b) });
   let lastErr: unknown = null;
   for (const url of [OVERPASS_URL, OVERPASS_MIRROR_URL]) {
+    if (deps.signal?.aborted) throw new Error("Site load cancelled");
     // Client timeout: a stalled request must not leave the panel on "Loading" forever.
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), OVERPASS_TIMEOUT_MS);
+    // The caller can cancel a load that is no longer needed (the tile left the view).
+    deps.signal?.addEventListener("abort", () => ctl.abort(), { once: true });
     try {
       const res = await callFetch(deps.fetch, url, {
         method: "POST",
@@ -382,6 +385,7 @@ export async function loadSite(
       lastErr = ctl.signal.aborted ? new Error(`Overpass timed out after ${OVERPASS_TIMEOUT_MS / 1000} s`) : err;
     }
   }
+  if (deps.signal?.aborted) throw new Error("Site load cancelled");
   const why = lastErr instanceof Error ? lastErr.message : String(lastErr);
   const noFallback = `Site data unavailable (${why}). No offline fallback in public/site-fallback.geojson.`;
   try {
