@@ -16,11 +16,14 @@ import type { TrafficAgent } from "./city3d";
 import { createCityTextures, createSkyEnvMap, type CityTextures, type PBRTextureSet } from "./textures";
 import { buildPhotorealCityGeometry, buildPhotorealDesignGeometry, type ArchMaterialBucket } from "./archGeometry";
 import {
+  buildBTSViaduct3D,
   buildInstancedTrees,
   buildParks3D,
   buildRoadNetwork3D,
   buildStreetFurniture,
   buildVehicleFleet,
+  buildWater3D,
+  type BTSViaduct3D,
   type InstancedStreetFurniture,
   type InstancedTrees,
   type InstancedVehicleFleet,
@@ -379,6 +382,8 @@ export interface UrbanEnvironmentInput {
   grass: FeatureCollection<Polygon>;
   trees: FeatureCollection<Polygon>;
   plotTrees: FeatureCollection<Polygon>;
+  waters?: FeatureCollection<Polygon>;
+  elevatedRails?: FeatureCollection<LineString>;
   traffic: TrafficAgent[];
   focusLL: LL;
 }
@@ -479,7 +484,11 @@ function makeArchMat(
   return mat;
 }
 
-export function createStylized3DLayer(id: string, originLL: LL): Stylized3DController {
+export function createStylized3DLayer(
+  id: string,
+  originLL: LL,
+  opts: { transparentGround?: boolean } = {},
+): Stylized3DController {
   const origin = makeLocalOrigin(originLL);
   let mapRef: MaplibreMap | null = null;
   let renderer: THREE.WebGLRenderer | null = null;
@@ -606,6 +615,16 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
   const turfMat = makeArchMat(textures?.turf ?? null, fogUniforms, {
     key: "turf", color: 0xffffff, roughness: 0.96, metalness: 0.0, bumpScale: 0.16, vertexColors: false, envMapIntensity: 0.25,
   });
+  const waterMat = new THREE.MeshStandardMaterial({
+    color: 0x3b7d94, roughness: 0.12, metalness: 0.35, envMapIntensity: 1.5,
+  });
+  attachAtmosphericHaze(waterMat, fogUniforms, "water");
+  const viaductMat = makeArchMat(textures?.paving ?? null, fogUniforms, {
+    key: "viaduct", color: 0xc9c4b9, roughness: 0.88, metalness: 0.06, bumpScale: 0.12, vertexColors: false, envMapIntensity: 0.55,
+  });
+  const shadowGroundMat = new THREE.ShadowMaterial({
+    color: 0x1a1e26, opacity: 0.32, transparent: true, depthWrite: false,
+  });
   const trunkMat = new THREE.MeshStandardMaterial({ color: 0x594232, roughness: 0.92, metalness: 0.0 });
   attachAtmosphericHaze(trunkMat, fogUniforms, "trunk");
   const foliageMat = new THREE.MeshStandardMaterial({
@@ -638,11 +657,13 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
   const designLineMat = new THREE.LineBasicMaterial({ color: 0x101318, transparent: true, opacity: 0.75 });
   const envelopeLineMat = new THREE.LineBasicMaterial({ color: ENVELOPE_LINE_COLOR, transparent: true, opacity: 0.82 });
 
-  // Large shadow-receiving urban ground plane at y = 0 (8km x 8km so no edge seam is ever visible)
+  // Large shadow-receiving urban ground plane at y = 0.
+  // When using the real OpenFreeMap Bangkok basemap, use a transparent ShadowMaterial so
+  // real Bangkok roads, parks, rivers, and city-wide 3D horizon buildings show through cleanly with sun shadows.
   const groundGeom = new THREE.PlaneGeometry(8000, 8000);
   groundGeom.rotateX(-Math.PI / 2);
-  const groundMesh = new THREE.Mesh(groundGeom, groundMat);
-  groundMesh.position.y = -0.02;
+  const groundMesh = new THREE.Mesh(groundGeom, opts.transparentGround ? shadowGroundMat : groundMat);
+  groundMesh.position.y = opts.transparentGround ? 0.01 : -0.02;
   groundMesh.receiveShadow = true;
   groundMesh.frustumCulled = false;
   scene.add(groundMesh);
@@ -666,6 +687,7 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
   let instancedPlotTrees: InstancedTrees | null = null;
   let instancedFurniture: InstancedStreetFurniture | null = null;
   let vehicleFleet: InstancedVehicleFleet | null = null;
+  let btsViaduct: BTSViaduct3D | null = null;
 
   // Default to Photoreal ("plain") look mode for realistic real-world city appearance
   let look: LookMode = "plain";
@@ -890,6 +912,11 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
         vehicleFleet.dispose();
         vehicleFleet = null;
       }
+      if (btsViaduct) {
+        urbanGroup.remove(btsViaduct.group);
+        btsViaduct.dispose();
+        btsViaduct = null;
+      }
 
       const focusEN = lonLatToLocalEN(env.focusLL, origin);
       const roadNet = buildRoadNetwork3D(env.roads, env.crosswalks, origin, focusEN);
@@ -912,6 +939,15 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
       const parks = buildParks3D(env.grass, origin);
       addRoadMesh(parks.curbs, sidewalkMat, 1, true);
       addRoadMesh(parks.turf, turfMat, 1, true);
+
+      if (env.waters && env.waters.features.length > 0) {
+        addRoadMesh(buildWater3D(env.waters, origin), waterMat, 1, true);
+      }
+
+      if (env.elevatedRails && env.elevatedRails.features.length > 0) {
+        btsViaduct = buildBTSViaduct3D(env.elevatedRails, origin, viaductMat);
+        urbanGroup.add(btsViaduct.group);
+      }
 
       const emptyPolys: FeatureCollection<Polygon> = { type: "FeatureCollection", features: [] };
       instancedTrees = buildInstancedTrees(env.trees, emptyPolys, origin, trunkMat, foliageMat);
@@ -1052,6 +1088,7 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
       instancedPlotTrees?.dispose();
       instancedFurniture?.dispose();
       vehicleFleet?.dispose();
+      btsViaduct?.dispose();
       groundGeom.dispose();
       for (const m of Object.values(cityMats)) m.dispose();
       designMatA.dispose();
@@ -1060,11 +1097,14 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
       clayMat.dispose();
       envelopeMat.dispose();
       groundMat.dispose();
+      shadowGroundMat.dispose();
       asphaltMat.dispose();
       sidewalkMat.dispose();
       markWhiteMat.dispose();
       markYellowMat.dispose();
       turfMat.dispose();
+      waterMat.dispose();
+      viaductMat.dispose();
       trunkMat.dispose();
       foliageMat.dispose();
       carBodyMat.dispose();

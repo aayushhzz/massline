@@ -125,4 +125,59 @@ describe("city3d polygon 3D scene", () => {
     expect(a1.buildings.features).toEqual(a2.buildings.features);
     expect(a1.buildings.features).not.toEqual(b1.buildings.features);
   });
+
+  it("preserveRealContext keeps true Bangkok skyscraper heights, BTS viaducts, water, and skips overlapping plot buildings", () => {
+    const c = lonLatToUtm47N(CENTER);
+    const towerPts = [
+      { x: c.x + 80, y: c.y - 15 },
+      { x: c.x + 115, y: c.y - 15 },
+      { x: c.x + 115, y: c.y + 15 },
+      { x: c.x + 80, y: c.y + 15 },
+    ];
+    const plotPts = [
+      { x: c.x - 18, y: c.y - 14 },
+      { x: c.x + 18, y: c.y - 14 },
+      { x: c.x + 18, y: c.y + 14 },
+      { x: c.x - 18, y: c.y + 14 },
+    ];
+    const site = {
+      buildings: [
+        { kind: "building" as const, coords: [...towerPts, towerPts[0]].map(utm47NToLonLat), heightM: 165, heightSource: "tag" as const, name: "Interchange 21" },
+        { kind: "building" as const, coords: [...plotPts, plotPts[0]].map(utm47NToLonLat), heightM: 24, heightSource: "tag" as const },
+      ],
+      roads: [{
+        kind: "road" as const,
+        coords: [{ x: c.x - 50, y: c.y + 40 }, { x: c.x + 150, y: c.y + 40 }].map(utm47NToLonLat),
+        name: "Sukhumvit Road",
+        widthM: 30,
+        widthSource: "tag" as const,
+        highway: "primary",
+      }],
+      elevatedRails: [{
+        kind: "rail" as const,
+        coords: [{ x: c.x - 50, y: c.y + 40 }, { x: c.x + 150, y: c.y + 40 }].map(utm47NToLonLat),
+        name: "BTS Sukhumvit Line",
+        layer: 3,
+      }],
+      waters: [{
+        kind: "water" as const,
+        coords: [
+          { x: c.x - 80, y: c.y - 80 },
+          { x: c.x - 50, y: c.y - 80 },
+          { x: c.x - 50, y: c.y - 50 },
+          { x: c.x - 80, y: c.y - 50 },
+        ].map(utm47NToLonLat),
+        name: "Park Pond",
+      }],
+    };
+    const scene = buildCityScene({ site, plotRing: plotPts.map(utm47NToLonLat), center: CENTER, preserveRealContext: true });
+    // True 165m height preserved (not capped at 80m), no fake grid roads added
+    const maxTop = Math.max(...scene.buildings.features.map((f) => Number(f.properties?.top ?? 0)));
+    expect(maxTop).toBeGreaterThanOrEqual(165);
+    expect(scene.roads.features).toHaveLength(1);
+    expect(scene.elevatedRails.features).toHaveLength(1);
+    expect(scene.waters.features).toHaveLength(1);
+    // Building overlapping the drawn plot was skipped (only the 165m tower's podium/shaft/crown remain)
+    expect(scene.buildings.features.length).toBeLessThanOrEqual(3);
+  });
 });

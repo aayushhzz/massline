@@ -11,6 +11,12 @@ import { type EnvelopeResult, type BuildingType, type RuleId, roadBaseSetback, s
 import { setSourceData, type SourceLike } from "./map/source";
 import { buildCityScene, buildDesignScene, type TrafficAgent } from "./map/city3d";
 import { createStylized3DLayer, TIME_PRESETS, type LookMode, type TimeOfDay } from "./map/stylized3d";
+import {
+  applyBasemapTime,
+  createBangkokMapStyle,
+  setOpenFreeMap3DVisible,
+  setOpenFreeMapNearFieldClip,
+} from "./map/bangkokBasemap";
 import { generateDesigns, type Design } from "./designs/designs";
 
 const RULE_IDS: RuleId[] = ["FAR", "HEIGHT_CAP", "ROAD_SETBACK", "SKY_PLANE", "SIDE_REAR_SETBACK"];
@@ -23,7 +29,7 @@ const RULE_LABEL: Record<RuleId, string> = {
 };
 import { lonLatToUtm47N, utm47NToLonLat } from "./geometry/projection";
 import { initModel, addVertex, moveVertex, toggleRoad, setRoadWidth, roadsFor, setMode, DEFAULT_ROAD_WIDTH_M, ROAD_WIDTH_RANGE_M, type LL, type Model } from "./state/model";
-import { bboxAround, bboxKey, loadSite, toGeoJSON, type BBox, type SiteData } from "./site/overpass";
+import { bboxAround, bboxKey, loadFallbackSite, loadSite, toGeoJSON, type BBox, type SiteData } from "./site/overpass";
 import { nearestRoad } from "./site/match";
 
 const CENTER: LL = { lon: 100.561, lat: 13.738 }; // central Bangkok, near Sukhumvit (Watthana, Zone ย.9)
@@ -38,7 +44,8 @@ let showDesign: "envelope" | "A" | "B" = "envelope";
 let recomputeMs = 0;
 let site: SiteData | null = null;
 let siteBox: BBox | null = null;
-let siteStatus = "Draw a plot to load site context.";
+let siteStatus = "Loading real Bangkok 3D context (OSM + OpenFreeMap)…";
+let show3DHorizon = true;
 let dragIndex: number | null = null;
 let suppressClick = false;
 let prefillSource: Record<number, string> = {};
@@ -72,14 +79,14 @@ let cityBuiltWithSite = false;
 
 const map = new MaplibreMap({
   container: "map",
-  style: { version: 8, sources: {}, layers: [{ id: "bg", type: "background", paint: { "background-color": TIME_PRESETS.day.bgColor } }] },
+  style: createBangkokMapStyle(IS_TEST),
   center: [CENTER.lon, CENTER.lat],
   zoom: IS_TEST ? 16.5 : AERIAL_VIEW.zoom,
   pitch: IS_TEST ? 55 : AERIAL_VIEW.pitch,
   bearing: IS_TEST ? -20 : AERIAL_VIEW.bearing,
   maxPitch: 80,
 });
-const stylized3D = createStylized3DLayer("stylized-3d", CENTER);
+const stylized3D = createStylized3DLayer("stylized-3d", CENTER, { transparentGround: !IS_TEST });
 
 function plotCenter(): LL {
   const ring = model.valid?.ring;
@@ -228,16 +235,32 @@ function envelopeFC(e: EnvelopeResult): FeatureCollection {
   return { type: "FeatureCollection", features };
 }
 
-// Build the surrounding 3D city once per session (randomized at start with SESSION_CITY_SEED,
-// then kept completely static regardless of plot, rule, or design changes).
+function siteBounds(data: SiteData | null): BBox | null {
+  if (!data || data.buildings.length === 0) return null;
+  let south = Infinity, north = -Infinity, west = Infinity, east = -Infinity;
+  for (const b of data.buildings) {
+    for (const p of b.coords) {
+      if (p.lat < south) south = p.lat;
+      if (p.lat > north) north = p.lat;
+      if (p.lon < west) west = p.lon;
+      if (p.lon > east) east = p.lon;
+    }
+  }
+  return Number.isFinite(south) ? { south, north, west, east } : null;
+}
+
+// Build the surrounding real Bangkok 3D city context (near-field PBR buildings, roads, BTS viaduct, water, trees)
+// and clip OpenFreeMap's city-wide 3D horizon buildings cleanly outside the near-field bbox.
 function buildStaticCityContext() {
+  const focus = plotCenter();
   const scene = buildCityScene({
     site,
-    plotRing: null,
-    center: CENTER,
+    plotRing: model.valid?.ring ?? null,
+    center: focus,
     buildingType: "condo",
     disabledRules: new Set(),
     seed: SESSION_CITY_SEED,
+    preserveRealContext: true,
   });
   trafficAgents = scene.traffic;
   setData("site-grass", scene.grass);
@@ -247,16 +270,21 @@ function buildStaticCityContext() {
   setData("site-trees", scene.trees);
   setData("site-props", scene.props);
   setData("site-vehicles", scene.vehicles);
-  stylized3D.setCityBuildings(scene.buildings, CENTER);
+  stylized3D.setCityBuildings(scene.buildings, focus);
   stylized3D.setUrbanEnvironment({
     roads: scene.roads,
     crosswalks: scene.crosswalks,
     grass: scene.grass,
+    waters: scene.waters,
+    elevatedRails: scene.elevatedRails,
     trees: scene.trees,
     plotTrees: { type: "FeatureCollection", features: [] },
     traffic: scene.traffic,
-    focusLL: CENTER,
+    focusLL: focus,
   });
+  if (!IS_TEST && mapReady) {
+    setOpenFreeMapNearFieldClip(map, siteBounds(site));
+  }
 }
 
 function pointsFC(draft: LL[]): FeatureCollection<Point> {
@@ -293,27 +321,31 @@ function contains(outer: BBox, inner: BBox) {
   return outer.south <= inner.south && outer.north >= inner.north && outer.west <= inner.west && outer.east >= inner.east;
 }
 
+function formatSiteSummary(data: SiteData, srcLabel: string): string {
+  const bts = data.elevatedRails?.length ?? 0;
+  const waters = data.waters?.length ?? 0;
+  const extras = [bts ? `${bts} BTS viaduct segs` : "", waters ? `${waters} water bodies` : ""].filter(Boolean).join(", ");
+  return `${data.buildings.length} real buildings, ${data.roads.length} roads${extras ? `, ${extras}` : ""} (${srcLabel}).`;
+}
+
 function ensureSite(ring: LL[]) {
-  const box = bboxAround(ring, 250);
+  const box = bboxAround(ring, 300);
   if (siteBox && contains(siteBox, box)) return;
   siteBox = box;
   const key = bboxKey(box);
-  siteStatus = "Loading site context (OSM)…";
+  siteStatus = "Loading live Bangkok 3D context (OSM Overpass)…";
   loadSite(box)
     .then((res) => {
       if (!siteBox || bboxKey(siteBox) !== key) return; // a newer box replaced this one
       site = res.data;
-      const srcName: Record<string, string> = { network: "live Overpass", cache: "cached", memory: "cached", fallback: "offline fallback" };
-      siteStatus = `${res.data.buildings.length} buildings, ${res.data.roads.length} roads (${srcName[res.source]}).`;
-      if (!cityBuiltWithSite) {
-        cityBuiltWithSite = true;
-        buildStaticCityContext();
-      }
+      const srcName: Record<string, string> = { network: "live Overpass OSM", cache: "cached OSM", memory: "cached OSM", fallback: "baked Bangkok OSM" };
+      siteStatus = formatSiteSummary(res.data, srcName[res.source]);
+      cityBuiltWithSite = true;
+      buildStaticCityContext();
       renderPanel();
     })
     .catch((err: Error) => {
-      site = null;
-      siteStatus = err.message;
+      if (!site) siteStatus = err.message;
       renderPanel();
     });
 }
@@ -511,12 +543,20 @@ function renderPanel() {
       ${designs.length ? designs.map(designHtml).join("") : `<p class="muted">Designs appear once the plot is valid.</p>`}
     </section>
     <section>
-      <h2>Site context <span class="tag">OSM</span></h2>
+      <h2>Site context <span class="tag verified">OSM + OpenFreeMap 3D</span></h2>
       <p>${siteStatus}</p>
+      <label class="row"><input type="checkbox" id="toggle-horizon-3d" ${show3DHorizon ? "checked" : ""}> City-wide Bangkok 3D skyline (OpenFreeMap vector tiles)</label>
+      <p class="muted small">Near-field PBR: OpenStreetMap 3D buildings, BTS Sukhumvit viaduct &amp; roads. Horizon: OpenFreeMap OpenMapTiles <code>render_height</code> (open-source, no API key).</p>
       <div class="btns"><button id="export-site" ${site ? "" : "disabled"}>Export site as fallback GeoJSON</button></div>
-      <p class="muted small">Save the download as public/site-fallback.geojson to ship it as the offline fallback.</p>
     </section>`;
   $("export-site").onclick = () => exportSite();
+  const horizonCb = document.getElementById("toggle-horizon-3d") as HTMLInputElement | null;
+  if (horizonCb) {
+    horizonCb.onchange = () => {
+      show3DHorizon = horizonCb.checked;
+      if (mapReady) setOpenFreeMap3DVisible(map, show3DHorizon);
+    };
+  }
   panel.querySelectorAll<HTMLInputElement>("input[data-rule]").forEach((cb) => {
     cb.onchange = () => {
       const r = cb.dataset.rule as RuleId;
@@ -549,7 +589,7 @@ function renderPanel() {
   $("mode-edit").onclick = () => { model = setMode(model, "edit"); render(); };
   $("example").onclick = () => { loadExample(); };
   $("fly-in").onclick = () => { playAerialFlyIn(); };
-  $("clear").onclick = () => { model = initModel(); prefillSource = {}; render(); };
+  $("clear").onclick = () => { model = initModel(); prefillSource = {}; if (mapReady && site) buildStaticCityContext(); render(); };
   panel.querySelectorAll<HTMLInputElement>("input[data-edge]").forEach((input) => {
     const applyWidth = () => {
       const idx = Number(input.dataset.edge);
@@ -611,6 +651,7 @@ function loadExample() {
   for (const p of ringToLL(corners)) model = addVertex(model, p);
   model = toggleRoad(model, 0);
   prefillSource = {};
+  if (mapReady && site) buildStaticCityContext();
   render();
   prefillFromOsm(0);
   playAerialFlyIn(CENTER);
@@ -682,6 +723,16 @@ map.on("load", () => {
   });
   mapReady = true;
   buildStaticCityContext();
+  // Immediately hydrate with our pre-baked real Bangkok Sukhumvit/Asok OSM 3D context (940 buildings, BTS viaduct, roads)
+  loadFallbackSite().then((baked) => {
+    if (!baked || cityBuiltWithSite) return;
+    site = baked;
+    siteBox = siteBounds(baked);
+    cityBuiltWithSite = true;
+    siteStatus = formatSiteSummary(baked, "baked Bangkok OSM");
+    buildStaticCityContext();
+    renderPanel();
+  });
   render();
   startTrafficLoop();
   // Wire World Gacha-style look & lighting toolbar (Plain + Lines / Line Art / Plain, Day / Dusk / Night, Ink)
@@ -699,7 +750,7 @@ map.on("load", () => {
       const next = btn.dataset.time as TimeOfDay;
       const tp = TIME_PRESETS[next];
       stylized3D.setTime(next);
-      map.setPaintProperty("bg", "background-color", tp.bgColor);
+      applyBasemapTime(map, next);
       map.setSky(tp.sky);
       map.setLight({ anchor: "map", ...tp.mapLight });
       document.querySelectorAll<HTMLButtonElement>("#style-bar button[data-time]").forEach((b) => {

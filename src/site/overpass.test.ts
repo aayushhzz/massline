@@ -66,6 +66,43 @@ describe("GeoJSON fallback round trip", () => {
     expect(back.buildings.map((b) => b.heightM)).toEqual(data.buildings.map((b) => b.heightM));
     expect(back.roads.map((r) => r.widthM)).toEqual(data.roads.map((r) => r.widthM));
   });
+
+  it("parses and round-trips building:part min_height, elevated BTS viaducts (skipping tunnels), and water", () => {
+    const rich = parseOverpass({
+      elements: [
+        {
+          type: "way",
+          tags: { "building:part": "yes", height: "60", min_height: "12", "building:colour": "#486e88" },
+          geometry: [{ lat: 13.738, lon: 100.56 }, { lat: 13.738, lon: 100.561 }, { lat: 13.739, lon: 100.561 }],
+        },
+        {
+          type: "way",
+          tags: { railway: "subway", bridge: "viaduct", layer: "3", name: "BTS Sukhumvit Line" },
+          geometry: [{ lat: 13.737, lon: 100.558 }, { lat: 13.737, lon: 100.564 }],
+        },
+        {
+          type: "way",
+          tags: { railway: "subway", tunnel: "yes", layer: "-2", name: "MRT Blue Line" },
+          geometry: [{ lat: 13.735, lon: 100.56 }, { lat: 13.741, lon: 100.56 }],
+        },
+        {
+          type: "way",
+          tags: { natural: "water", name: "Benchasiri Lake" },
+          geometry: [{ lat: 13.73, lon: 100.567 }, { lat: 13.73, lon: 100.568 }, { lat: 13.731, lon: 100.568 }],
+        },
+      ],
+    });
+    expect(rich.buildings).toHaveLength(1);
+    expect(rich.buildings[0]).toMatchObject({ heightM: 60, minHeightM: 12, colour: "#486e88", isPart: true });
+    expect(rich.elevatedRails).toHaveLength(1);
+    expect(rich.elevatedRails![0].name).toBe("BTS Sukhumvit Line");
+    expect(rich.waters).toHaveLength(1);
+
+    const back = fromGeoJSON(JSON.parse(JSON.stringify(toGeoJSON(rich))));
+    expect(back.buildings[0]).toMatchObject({ heightM: 60, minHeightM: 12, colour: "#486e88", isPart: true });
+    expect(back.elevatedRails).toHaveLength(1);
+    expect(back.waters).toHaveLength(1);
+  });
 });
 
 describe("query and bbox", () => {

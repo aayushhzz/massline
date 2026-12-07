@@ -13,7 +13,7 @@ import {
 import { area as polyArea, type Pt } from "../geometry/areas";
 import { lonLatToUtm47N, utm47NToLonLat } from "../geometry/projection";
 import { RULES } from "../rules/table";
-import type { Building, GreenArea, Road, SiteData } from "../site/overpass";
+import type { Building, ElevatedRail, GreenArea, Road, SiteData, WaterArea } from "../site/overpass";
 import type { LL } from "../state/model";
 
 const GLASS_TOWER_COLORS = ["#2d5d72", "#346a82", "#285266", "#3b768f"];
@@ -399,6 +399,162 @@ function buildBuildingFeatures(
         geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(topPlate, 0.55))] },
       });
     }
+  }
+  return { type: "FeatureCollection", features };
+}
+
+// Authentic Bangkok architectural palette (Sukhumvit glass towers, tropical concrete condos, shophouses)
+const BKK_TOWER_COLORS = ["#3a657a", "#4a7488", "#5a7c8c", "#355a6e", "#6c8696", "#8396a2"];
+const BKK_CONDO_COLORS = ["#d6cfc0", "#cfc6b4", "#c5beb2", "#ddd7c9", "#b9b4aa"];
+const BKK_SHOPHOUSE_COLORS = ["#e2d5be", "#d8c4a3", "#c9926b", "#d9c9b2", "#c67d5e", "#e5dccb"];
+
+function normalizeOsmColor(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const s = raw.trim().toLowerCase();
+  if (/^#[0-9a-f]{6}$/.test(s)) return s;
+  if (/^#[0-9a-f]{3}$/.test(s)) return `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`;
+  const named: Record<string, string> = {
+    white: "#e8e6e0",
+    beige: "#dcd1bc",
+    cream: "#e5dcc8",
+    grey: "#9ca3ab",
+    gray: "#9ca3ab",
+    lightgrey: "#c4c9cf",
+    silver: "#b8c0c8",
+    brown: "#9c7a62",
+    tan: "#cbb699",
+    yellow: "#d9c27e",
+    orange: "#c9855a",
+    red: "#a85646",
+    blue: "#486e88",
+    lightblue: "#6e93ad",
+    green: "#5b7d64",
+    black: "#323842",
+  };
+  return named[s] ?? null;
+}
+
+// Build real Bangkok OSM buildings preserving exact footprints, true heights (including 100m+ Sukhumvit towers),
+// building:part min_height overhangs, and OSM colours. Skips buildings overlapping the user's drawn plot.
+function buildRealBangkokBuildings(
+  buildings: Building[],
+  plotPts: Pt[] | null,
+): FeatureCollection<Polygon> {
+  const features: Feature<Polygon>[] = [];
+
+  for (const b of buildings) {
+    if (b.coords.length < 3) continue;
+    const pts = llToPtRing(b.coords);
+    const openPts = pts[0].x === pts[pts.length - 1].x && pts[0].y === pts[pts.length - 1].y ? pts.slice(0, -1) : pts;
+    if (openPts.length < 3) continue;
+
+    const c = polyCentroid(openPts);
+    if (plotPts && plotPts.length >= 3 && pointInPoly(c, plotPts)) continue;
+
+    const footprintArea = polyArea(openPts);
+    if (footprintArea < 12) continue;
+
+    const seed = hash2D(c.x * 0.07, c.y * 0.09);
+    const baseH = Math.max(0, b.minHeightM ?? 0);
+    const topH = Math.max(baseH + 2.8, b.heightM);
+    const totalH = topH - baseH;
+    const ring = toLLRing(openPts);
+    const osmColor = normalizeOsmColor(b.colour);
+
+    if (b.isPart || baseH > 0.5) {
+      const partColor = osmColor ?? (topH >= 28 ? BKK_TOWER_COLORS[Math.floor(seed * BKK_TOWER_COLORS.length)] : BKK_CONDO_COLORS[Math.floor(seed * BKK_CONDO_COLORS.length)]);
+      features.push({
+        type: "Feature",
+        properties: { base: baseH, top: topH, color: partColor },
+        geometry: { type: "Polygon", coordinates: [ring] },
+      });
+      continue;
+    }
+
+    if (topH >= 28) {
+      // Bangkok Sukhumvit / Asok high-rise tower: podium/lobby base + main glass/concrete tower + rooftop crown
+      const towerColor = osmColor ?? BKK_TOWER_COLORS[Math.floor(seed * BKK_TOWER_COLORS.length)];
+      const podiumH = Math.min(9.6, topH * 0.22);
+      features.push({
+        type: "Feature",
+        properties: { base: 0, top: podiumH, color: "#686e78" },
+        geometry: { type: "Polygon", coordinates: [ring] },
+      });
+      features.push({
+        type: "Feature",
+        properties: { base: podiumH, top: topH, color: towerColor },
+        geometry: { type: "Polygon", coordinates: [ring] },
+      });
+      if (footprintArea > 180) {
+        features.push({
+          type: "Feature",
+          properties: { base: topH, top: topH + Math.min(3.5, totalH * 0.04), color: ROOF_DARK },
+          geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(openPts, 0.56))] },
+        });
+      }
+    } else if (topH >= 13) {
+      // Mid-rise Bangkok condominium / office / hotel
+      const condoColor = osmColor ?? BKK_CONDO_COLORS[Math.floor(seed * BKK_CONDO_COLORS.length)];
+      features.push({
+        type: "Feature",
+        properties: { base: 0, top: 3.6, color: "#646972" },
+        geometry: { type: "Polygon", coordinates: [ring] },
+      });
+      features.push({
+        type: "Feature",
+        properties: { base: 3.6, top: topH, color: condoColor },
+        geometry: { type: "Polygon", coordinates: [ring] },
+      });
+      if (footprintArea > 120) {
+        features.push({
+          type: "Feature",
+          properties: { base: topH, top: topH + 1.6, color: ROOF_DARK },
+          geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(openPts, 0.45))] },
+        });
+      }
+    } else {
+      // Low-rise Bangkok shophouse / townhome / soi commercial building
+      const wallColor = osmColor ?? BKK_SHOPHOUSE_COLORS[Math.floor(seed * BKK_SHOPHOUSE_COLORS.length)];
+      features.push({
+        type: "Feature",
+        properties: { base: 0, top: topH, color: wallColor },
+        geometry: { type: "Polygon", coordinates: [ring] },
+      });
+      if (seed > 0.45 && footprintArea > 45 && footprintArea < 800) {
+        features.push({
+          type: "Feature",
+          properties: { base: topH, top: topH + 1.0, color: seed > 0.72 ? ROOF_TERRA : ROOF_DARK },
+          geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(openPts, 0.86))] },
+        });
+      }
+    }
+  }
+
+  return { type: "FeatureCollection", features };
+}
+
+function buildWaterFeatures(waters: WaterArea[]): FeatureCollection<Polygon> {
+  const features: Feature<Polygon>[] = [];
+  for (const w of waters) {
+    if (w.coords.length < 3) continue;
+    features.push({
+      type: "Feature",
+      properties: { name: w.name ?? "" },
+      geometry: { type: "Polygon", coordinates: [closeLLRing(w.coords)] },
+    });
+  }
+  return { type: "FeatureCollection", features };
+}
+
+function buildElevatedRailFeatures(rails: ElevatedRail[]): FeatureCollection<LineString> {
+  const features: Feature<LineString>[] = [];
+  for (const r of rails) {
+    if (r.coords.length < 2) continue;
+    features.push({
+      type: "Feature",
+      properties: { name: r.name ?? "BTS Sukhumvit Line", layer: r.layer ?? 1 },
+      geometry: { type: "LineString", coordinates: r.coords.map((p) => [p.lon, p.lat]) },
+    });
   }
   return { type: "FeatureCollection", features };
 }
@@ -876,6 +1032,8 @@ export type CitySceneFCs = {
   buildings: FeatureCollection<Polygon>;
   roads: FeatureCollection<LineString>;
   grass: FeatureCollection<Polygon>;
+  waters: FeatureCollection<Polygon>;
+  elevatedRails: FeatureCollection<LineString>;
   trees: FeatureCollection<Polygon>;
   vehicles: FeatureCollection<Polygon>;
   traffic: TrafficAgent[];
@@ -890,6 +1048,7 @@ export function buildCityScene(opts: {
   buildingType?: BuildingType;
   disabledRules?: ReadonlySet<RuleId>;
   seed?: number;
+  preserveRealContext?: boolean;
 }): CitySceneFCs {
   const prevSeed = activeSeed;
   activeSeed = opts.seed ?? 0;
@@ -898,24 +1057,67 @@ export function buildCityScene(opts: {
     const centerPt = plotPts ? polyCentroid(plotPts) : lonLatToUtm47N(opts.center);
     const buildingType = opts.buildingType ?? "condo";
     const disabledRules = opts.disabledRules ?? new Set<RuleId>();
+    const useRealBangkok = Boolean(
+      opts.preserveRealContext && opts.site && opts.site.buildings.length > 0,
+    );
 
-    const data = buildMergedCityData(centerPt, plotPts, opts.site);
+    const data = useRealBangkok
+      ? {
+          buildings: opts.site!.buildings,
+          roads: opts.site!.roads,
+          greens: opts.site!.greens ?? [],
+          waters: opts.site!.waters ?? [],
+          elevatedRails: opts.site!.elevatedRails ?? [],
+          trees: opts.site!.trees ?? [],
+        }
+      : buildMergedCityData(centerPt, plotPts, opts.site);
 
     const buildingPolys = data.buildings.filter((b) => b.coords.length >= 3).map((b) => llToPtRing(b.coords));
     const roadPolys = data.roads.map((r) => llToPtRing(r.coords));
-    const { grass, syntheticGreens } = buildGrassFeatures(data.greens ?? [], buildingPolys, roadPolys, centerPt, plotPts);
+    const { grass, syntheticGreens } = useRealBangkok
+      ? {
+          grass: {
+            type: "FeatureCollection" as const,
+            features: [
+              ...(data.greens ?? []).filter((g) => g.coords.length >= 3).map((g) => ({
+                type: "Feature" as const,
+                properties: { base: 0.05, top: 0.22, color: "#5e9c3e", name: g.name ?? "" },
+                geometry: { type: "Polygon" as const, coordinates: [closeLLRing(g.coords)] },
+              })),
+              ...(plotPts && plotPts.length >= 3
+                ? [{
+                    type: "Feature" as const,
+                    properties: { base: 0, top: 0.22, color: "#84c956", name: "plot-lawn" },
+                    geometry: { type: "Polygon" as const, coordinates: [toLLRing(plotPts)] },
+                  }]
+                : []),
+            ],
+          },
+          syntheticGreens: [] as GreenArea[],
+        }
+      : buildGrassFeatures(data.greens ?? [], buildingPolys, roadPolys, centerPt, plotPts);
     const allGreens = [...(data.greens ?? []), ...syntheticGreens];
 
     const explicitTrees = (data.trees ?? []).map((t) => ({ pt: lonLatToUtm47N(t.coord) }));
     const { trees, bushes } = scatterTreesAndBushes(data.roads, allGreens, buildingPolys, centerPt, plotPts, explicitTrees);
     const { traffic, crosswalks, streetlights } = buildRoadLifeFeatures(data.roads, centerPt, plotPts);
-    const cityBuildings = buildBuildingFeatures(data.buildings, data.roads, centerPt, buildingType, disabledRules);
-    const skyline = buildHorizonSkyline(centerPt, disabledRules);
+
+    const buildingsFC = useRealBangkok
+      ? buildRealBangkokBuildings(data.buildings, plotPts)
+      : {
+          type: "FeatureCollection" as const,
+          features: [
+            ...buildBuildingFeatures(data.buildings, data.roads, centerPt, buildingType, disabledRules).features,
+            ...buildHorizonSkyline(centerPt, disabledRules),
+          ],
+        };
 
     return {
-      buildings: { type: "FeatureCollection", features: [...cityBuildings.features, ...skyline] },
+      buildings: buildingsFC,
       roads: buildRoadFeatures(data.roads),
       grass,
+      waters: buildWaterFeatures(data.waters ?? []),
+      elevatedRails: buildElevatedRailFeatures(data.elevatedRails ?? []),
       trees: buildTreeFeatures(trees),
       vehicles: buildTrafficFC(traffic, 0),
       traffic,

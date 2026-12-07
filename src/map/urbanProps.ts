@@ -831,3 +831,170 @@ export function buildParks3D(
 
   return { turf: toBufferGeom(turfB), curbs: toBufferGeom(curbB) };
 }
+
+/**
+ * Builds reflective tropical water polygons (Benchasiri / Benjakitti park lakes, khlongs) in Three.js.
+ */
+export function buildWater3D(
+  waterFC: FeatureCollection<Polygon>,
+  origin: LocalOrigin,
+): THREE.BufferGeometry | null {
+  const waterB = makeSimpleBuilder();
+  for (const f of waterFC.features) {
+    if (!f.geometry || f.geometry.type !== "Polygon") continue;
+    const ring = ringToLocalEN(f.geometry.coordinates[0], origin);
+    if (ring.length < 3) continue;
+    const contour = ring.map((p) => new THREE.Vector2(p.x, p.y));
+    const faces = THREE.ShapeUtils.triangulateShape(contour, []);
+    const y = 0.08;
+    for (const [ia, ib, ic] of faces) {
+      const a = contour[ia], b = contour[ib], c = contour[ic];
+      const e1x = c.x - a.x, e1z = -c.y - -a.y;
+      const e2x = b.x - a.x, e2z = -b.y - -a.y;
+      const cy = e1z * e2x - e1x * e2z;
+      if (cy >= 0) {
+        waterB.pos.push(a.x, y, -a.y, c.x, y, -c.y, b.x, y, -b.y);
+        waterB.uv.push(a.x / 16, a.y / 16, c.x / 16, c.y / 16, b.x / 16, b.y / 16);
+      } else {
+        waterB.pos.push(a.x, y, -a.y, b.x, y, -b.y, c.x, y, -c.y);
+        waterB.uv.push(a.x / 16, a.y / 16, b.x / 16, b.y / 16, c.x / 16, c.y / 16);
+      }
+      waterB.norm.push(0, 1, 0, 0, 1, 0, 0, 1, 0);
+    }
+  }
+  return toBufferGeom(waterB);
+}
+
+export interface BTSViaduct3D {
+  group: THREE.Group;
+  dispose: () => void;
+}
+
+/**
+ * Builds the iconic Bangkok BTS Skytrain elevated concrete viaduct (deck, parapets, support piers, track bed)
+ * from real OSM elevated railway geometries (e.g., BTS Sukhumvit Line along Sukhumvit Road).
+ */
+export function buildBTSViaduct3D(
+  railsFC: FeatureCollection<LineString>,
+  origin: LocalOrigin,
+  concreteMat: THREE.Material,
+): BTSViaduct3D {
+  const group = new THREE.Group();
+  const disposables: (THREE.BufferGeometry | THREE.Material)[] = [];
+  if (!railsFC.features.length) {
+    return { group, dispose: () => {} };
+  }
+
+  const deckB = makeSimpleBuilder();
+  const trackB = makeSimpleBuilder();
+  const pierCenters: { x: number; z: number }[] = [];
+  const PIER_SPACING_M = 28;
+  const DECK_Y0 = 8.4;
+  const DECK_Y1 = 9.7;
+  const PARAPET_Y1 = 10.9;
+
+  for (const f of railsFC.features) {
+    if (!f.geometry || f.geometry.type !== "LineString") continue;
+    const pts = f.geometry.coordinates.map(([lon, lat]) => lonLatToLocalEN({ lon, lat }, origin));
+    if (pts.length < 2) continue;
+
+    let distSincePier = PIER_SPACING_M * 0.5;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i], b = pts[i + 1];
+      const ax = a.x, az = -a.y;
+      const bx = b.x, bz = -b.y;
+      const len = Math.hypot(bx - ax, bz - az);
+      if (len < 0.5) continue;
+
+      // Box-girder concrete viaduct deck
+      pushStripBox(deckB, ax, az, bx, bz, 2.35, DECK_Y0, DECK_Y1, 6, 8);
+      // Dark ballast/track bed on top of deck
+      pushStripBox(trackB, ax, az, bx, bz, 1.75, DECK_Y1, DECK_Y1 + 0.14, 4, 6);
+
+      // Left & right acoustic concrete parapets
+      const nx = -(bz - az) / len;
+      const nz = (bx - ax) / len;
+      for (const side of [-1, 1]) {
+        const ox = nx * 2.2 * side;
+        const oz = nz * 2.2 * side;
+        pushStripBox(deckB, ax + ox, az + oz, bx + ox, bz + oz, 0.22, DECK_Y1, PARAPET_Y1, 2, 6);
+      }
+
+      // Place concrete support piers along the viaduct (deduplicated for parallel dual tracks)
+      let pos = 0;
+      while (pos < len) {
+        const rem = PIER_SPACING_M - distSincePier;
+        if (pos + rem <= len) {
+          pos += rem;
+          const t = pos / len;
+          const px = ax + (bx - ax) * t;
+          const pz = az + (bz - az) * t;
+          if (!pierCenters.some((c) => Math.hypot(c.x - px, c.z - pz) < 12)) {
+            pierCenters.push({ x: px, z: pz });
+          }
+          distSincePier = 0;
+        } else {
+          distSincePier += len - pos;
+          break;
+        }
+      }
+    }
+  }
+
+  const deckGeom = toBufferGeom(deckB);
+  if (deckGeom) {
+    const deckMesh = new THREE.Mesh(deckGeom, concreteMat);
+    deckMesh.castShadow = true;
+    deckMesh.receiveShadow = true;
+    deckMesh.frustumCulled = false;
+    deckMesh.renderOrder = 3;
+    group.add(deckMesh);
+    disposables.push(deckGeom);
+  }
+
+  const trackGeom = toBufferGeom(trackB);
+  if (trackGeom) {
+    const trackMat = new THREE.MeshStandardMaterial({ color: 0x3b4048, roughness: 0.9, metalness: 0.15 });
+    const trackMesh = new THREE.Mesh(trackGeom, trackMat);
+    trackMesh.receiveShadow = true;
+    trackMesh.frustumCulled = false;
+    trackMesh.renderOrder = 3;
+    group.add(trackMesh);
+    disposables.push(trackGeom, trackMat);
+  }
+
+  if (pierCenters.length > 0) {
+    const pierGeom = new THREE.CylinderGeometry(0.85, 0.95, DECK_Y0 + 0.2, 10);
+    pierGeom.translate(0, (DECK_Y0 + 0.2) / 2, 0);
+    const capGeom = new THREE.BoxGeometry(5.6, 0.9, 2.2);
+    capGeom.translate(0, DECK_Y0 - 0.35, 0);
+    const piers = new THREE.InstancedMesh(pierGeom, concreteMat, pierCenters.length);
+    const caps = new THREE.InstancedMesh(capGeom, concreteMat, pierCenters.length);
+    const dummy = new THREE.Object3D();
+    for (let i = 0; i < pierCenters.length; i++) {
+      dummy.position.set(pierCenters[i].x, 0, pierCenters[i].z);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      piers.setMatrixAt(i, dummy.matrix);
+      caps.setMatrixAt(i, dummy.matrix);
+    }
+    piers.castShadow = true;
+    piers.receiveShadow = true;
+    piers.frustumCulled = false;
+    piers.renderOrder = 2;
+    caps.castShadow = true;
+    caps.receiveShadow = true;
+    caps.frustumCulled = false;
+    caps.renderOrder = 2;
+    group.add(piers, caps);
+    disposables.push(pierGeom, capGeom);
+  }
+
+  return {
+    group,
+    dispose() {
+      for (const d of disposables) d.dispose();
+    },
+  };
+}
