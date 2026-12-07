@@ -15,6 +15,7 @@
   "devDependencies": {
     "@cloudflare/vite-plugin": "^1.72.1",
     "@playwright/test": "^1.65.2",
+    "@types/three": "^0.187.0",
     "typescript": "^7.0.2",
     "vite": "^8.4.1",
     "vitest": "^5.1.2",
@@ -22,6 +23,7 @@
   },
   "dependencies": {
     "maplibre-gl": "^6.21.0",
-    "polygon-clipping": "^0.15.7"
+    "polygon-clipping": "^0.15.7",
+    "three": "^0.187.0"
   }
 }

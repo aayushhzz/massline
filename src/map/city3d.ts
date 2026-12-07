@@ -1,0 +1,973 @@
+// Polygon 3D city scene generator (Synty POLYGON City Pack aesthetic):
+// full-horizon low-poly city with varied buildings, paved city-block plinths, lush grass parks,
+// multi-lane roads with crosswalks & low-poly vehicles, diverse 3D trees, bushes, and streetlights.
+import type { Feature, FeatureCollection, LineString, Polygon } from "geojson";
+import type { Design } from "../designs/designs";
+import {
+  MAX_SEARCH_HEIGHT_M,
+  roadSideSetback,
+  sideSetbackAt,
+  type BuildingType,
+  type RuleId,
+} from "../envelope/envelope";
+import { area as polyArea, type Pt } from "../geometry/areas";
+import { lonLatToUtm47N, utm47NToLonLat } from "../geometry/projection";
+import { RULES } from "../rules/table";
+import type { Building, GreenArea, Road, SiteData } from "../site/overpass";
+import type { LL } from "../state/model";
+
+const GLASS_TOWER_COLORS = ["#2d5d72", "#346a82", "#285266", "#3b768f"];
+const BRICK_BUILDING_COLORS = ["#b55c46", "#c46d52", "#a8523d", "#c9835b"];
+const WARM_STUCCO_COLORS = ["#dfd3bc", "#d6c3a1", "#e4dcc9", "#cbbba0"];
+const SKYLINE_COLORS = ["#7d99ad", "#8ba5b8", "#6e8ca3", "#96aec0"];
+const ROOF_DARK = "#4b525e";
+const ROOF_TERRA = "#9e4f3f";
+const SLAB_LIGHT = "#e8e5dc";
+const TRUNK_COLOR = "#6b4735";
+
+const DECIDUOUS_TIERS = [
+  { scale: 1.0, z0: 0.30, z1: 0.64, sides: 7, rot: 0, colors: ["#56993d", "#63a845", "#4c8a35", "#6eb54e"] },
+  { scale: 0.76, z0: 0.56, z1: 0.86, sides: 6, rot: 0.45, colors: ["#6ab04b", "#77bf54", "#5ea142", "#82cc5d"] },
+  { scale: 0.44, z0: 0.80, z1: 1.0, sides: 5, rot: 0.9, colors: ["#7ec75a", "#8bd465", "#70b84f", "#95de6e"] },
+];
+
+const PINE_TIERS = [
+  { scale: 0.95, z0: 0.22, z1: 0.52, sides: 5, rot: 0.1, colors: ["#467d31", "#4f8a38", "#3e702b", "#57963e"] },
+  { scale: 0.68, z0: 0.48, z1: 0.78, sides: 5, rot: 0.7, colors: ["#55943c", "#60a344", "#4b8534", "#69b04b"] },
+  { scale: 0.38, z0: 0.72, z1: 1.0, sides: 5, rot: 1.3, colors: ["#67ab48", "#74ba52", "#5c9c3f", "#7ec75a"] },
+];
+
+const VEHICLE_COLORS = ["#f5b82e", "#d94b3d", "#3a7bd5", "#2fa89c", "#f0f0ec", "#e67e22", "#9b59b6"];
+
+const HIGHWAY_DEFAULT_WIDTH: Record<string, number> = {
+  motorway: 20,
+  trunk: 18,
+  primary: 16,
+  secondary: 13,
+  tertiary: 10,
+  residential: 8,
+  living_street: 7,
+  unclassified: 7,
+  service: 5.5,
+};
+
+function hash2D(x: number, y: number): number {
+  const s = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
+  return s - Math.floor(s);
+}
+
+function toLLRing(pts: Pt[]): number[][] {
+  const closed = [...pts, pts[0]];
+  return closed.map((p) => {
+    const ll = utm47NToLonLat(p);
+    return [ll.lon, ll.lat];
+  });
+}
+
+function llToPtRing(coords: LL[]): Pt[] {
+  return coords.map((c) => lonLatToUtm47N(c));
+}
+
+function pointInPoly(p: Pt, poly: Pt[]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x, yi = poly[i].y;
+    const xj = poly[j].x, yj = poly[j].y;
+    if ((yi > p.y) !== (yj > p.y) && p.x < ((xj - xi) * (p.y - yi)) / (yj - yi + 1e-12) + xi) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+function distToSegmentSq(p: Pt, a: Pt, b: Pt): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-9) return (p.x - a.x) ** 2 + (p.y - a.y) ** 2;
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+  const px = a.x + t * dx;
+  const py = a.y + t * dy;
+  return (p.x - px) ** 2 + (p.y - py) ** 2;
+}
+
+function nearAnyRoad(p: Pt, roadPts: Pt[][], minClearanceM: number): boolean {
+  const minSq = minClearanceM * minClearanceM;
+  for (const r of roadPts) {
+    for (let i = 0; i < r.length - 1; i++) {
+      if (distToSegmentSq(p, r[i], r[i + 1]) < minSq) return true;
+    }
+  }
+  return false;
+}
+
+function insideAnyPoly(p: Pt, polys: Pt[][]): boolean {
+  for (const poly of polys) {
+    if (poly.length >= 3 && pointInPoly(p, poly)) return true;
+  }
+  return false;
+}
+
+function regularPolygon(cx: number, cy: number, radiusM: number, sides: number, rotRad: number): Pt[] {
+  const pts: Pt[] = [];
+  for (let i = 0; i < sides; i++) {
+    const a = rotRad + (i * 2 * Math.PI) / sides;
+    pts.push({ x: cx + radiusM * Math.cos(a), y: cy + radiusM * Math.sin(a) });
+  }
+  return pts;
+}
+
+function orientedRect(cx: number, cy: number, lengthM: number, widthM: number, angleRad: number): Pt[] {
+  const hl = lengthM / 2;
+  const hw = widthM / 2;
+  const cos = Math.cos(angleRad);
+  const sin = Math.sin(angleRad);
+  const corners = [
+    [-hl, -hw],
+    [hl, -hw],
+    [hl, hw],
+    [-hl, hw],
+  ];
+  return corners.map(([lx, ly]) => ({
+    x: cx + lx * cos - ly * sin,
+    y: cy + lx * sin + ly * cos,
+  }));
+}
+
+function polyCentroid(pts: Pt[]): Pt {
+  let x = 0, y = 0;
+  for (const p of pts) { x += p.x; y += p.y; }
+  return { x: x / pts.length, y: y / pts.length };
+}
+
+function scalePolyFromCentroid(pts: Pt[], factor: number): Pt[] {
+  const c = polyCentroid(pts);
+  return pts.map((p) => ({ x: c.x + (p.x - c.x) * factor, y: c.y + (p.y - c.y) * factor }));
+}
+
+function closeLLRing(coords: LL[]): number[][] {
+  if (coords.length === 0) return [];
+  const first = coords[0];
+  const last = coords[coords.length - 1];
+  const closed = first.lon === last.lon && first.lat === last.lat ? coords : [...coords, first];
+  return closed.map((p) => [p.lon, p.lat]);
+}
+
+// Build low-poly 3D tree features (mixed deciduous and conical pine trees).
+export function buildTreeFeatures(trees: { pt: Pt; heightM?: number; radiusM?: number }[]): FeatureCollection<Polygon> {
+  const features: Feature<Polygon>[] = [];
+  for (const t of trees) {
+    const hSeed = hash2D(t.pt.x * 0.13, t.pt.y * 0.17);
+    const isPine = hSeed > 0.58;
+    const totalH = t.heightM ?? 6.5 + hSeed * 5.0;
+    const baseR = t.radiusM ?? (isPine ? 2.1 : 2.6) + hSeed * 1.3;
+    const trunkH = totalH * (isPine ? 0.26 : 0.34);
+
+    features.push({
+      type: "Feature",
+      properties: { base: 0, top: trunkH, color: TRUNK_COLOR, kind: "trunk" },
+      geometry: { type: "Polygon", coordinates: [toLLRing(regularPolygon(t.pt.x, t.pt.y, 0.38, 6, hSeed))] },
+    });
+
+    const tiers = isPine ? PINE_TIERS : DECIDUOUS_TIERS;
+    const colorIdx = Math.floor(hSeed * 4) % 4;
+    for (const tier of tiers) {
+      features.push({
+        type: "Feature",
+        properties: {
+          base: totalH * tier.z0,
+          top: totalH * tier.z1,
+          color: tier.colors[colorIdx],
+          kind: "canopy",
+        },
+        geometry: {
+          type: "Polygon",
+          coordinates: [toLLRing(regularPolygon(t.pt.x, t.pt.y, baseR * tier.scale, tier.sides, tier.rot + hSeed))],
+        },
+      });
+    }
+  }
+  return { type: "FeatureCollection", features };
+}
+
+// Find the nearest road's width and unit vector pointing from that road toward point p.
+function nearestRoadInfo(
+  p: Pt,
+  roads: { pts: Pt[]; widthM: number }[],
+): { widthM: number; awayX: number; awayY: number } {
+  let bestDistSq = Infinity;
+  let bestWidth = 12;
+  let awayX = 0;
+  let awayY = 1;
+  for (const r of roads) {
+    for (let i = 0; i < r.pts.length - 1; i++) {
+      const a = r.pts[i], b = r.pts[i + 1];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const lenSq = dx * dx + dy * dy;
+      const t = lenSq < 1e-9 ? 0 : Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+      const qx = a.x + t * dx, qy = a.y + t * dy;
+      const vx = p.x - qx, vy = p.y - qy;
+      const dSq = vx * vx + vy * vy;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        bestWidth = r.widthM;
+        const len = Math.hypot(vx, vy);
+        if (len > 1e-4) {
+          awayX = vx / len;
+          awayY = vy / len;
+        }
+      }
+    }
+  }
+  return { widthM: bestWidth, awayX, awayY };
+}
+
+function polySpanM(pts: Pt[]): { minDim: number; maxDim: number } {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const p of pts) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  const w = maxX - minX;
+  const d = maxY - minY;
+  return { minDim: Math.min(w, d), maxDim: Math.max(w, d) };
+}
+
+// Shrink a parcel polygon inward by side setback on all sides and shift away from the road by extra road/sky-plane setback.
+function insetParcelPoly(
+  lotPts: Pt[],
+  sideM: number,
+  roadM: number,
+  awayX: number,
+  awayY: number,
+): Pt[] | null {
+  const { minDim } = polySpanM(lotPts);
+  const extraRoad = Math.max(0, roadM - sideM);
+  const usable = minDim - 2 * sideM - extraRoad;
+  if (usable < 5.5) return null;
+  const scale = Math.max(0.22, Math.min(1, usable / Math.max(minDim, 1)));
+  const c = polyCentroid(lotPts);
+  const shift = extraRoad * 0.5;
+  return lotPts.map((p) => ({
+    x: c.x + (p.x - c.x) * scale + awayX * shift,
+    y: c.y + (p.y - c.y) * scale + awayY * shift,
+  }));
+}
+
+// Build stylized city buildings obeying the same Bangkok Zone ย.9 rules as the subject building:
+// floor height (3.2 m), height cap (80 m), FAR ≤ 7:1, open space ≥ 4.5% of GFA,
+// side setbacks by height band (2 / 3 / 6 m), road setback, and 2×(W+d) sky-plane step-backs.
+function buildBuildingFeatures(
+  buildings: Building[],
+  roads: Road[],
+  centerPt: Pt,
+  buildingType: BuildingType,
+  disabledRules: ReadonlySet<RuleId>,
+): FeatureCollection<Polygon> {
+  const features: Feature<Polygon>[] = [];
+  const floorM = RULES.FLOOR_TO_FLOOR_M;
+  const heightLimitM = disabledRules.has("HEIGHT_CAP") ? MAX_SEARCH_HEIGHT_M : RULES.HEIGHT_CAP_M;
+  const roadInfos = roads.map((r) => ({
+    pts: llToPtRing(r.coords),
+    widthM: r.widthM ?? (r.highway ? HIGHWAY_DEFAULT_WIDTH[r.highway] : undefined) ?? 12,
+  }));
+
+  for (const b of buildings) {
+    if (b.coords.length < 3) continue;
+    const pts = llToPtRing(b.coords);
+    const openPts = pts[0].x === pts[pts.length - 1].x && pts[0].y === pts[pts.length - 1].y ? pts.slice(0, -1) : pts;
+    if (openPts.length < 3) continue;
+
+    const c = polyCentroid(openPts);
+    const dist = Math.hypot(c.x - centerPt.x, c.y - centerPt.y);
+    const seed = hash2D(c.x * 0.07, c.y * 0.09);
+
+    // Concrete parcel / lot plinth around each building (the plot to which ย.9 rules apply).
+    const lotPts = scalePolyFromCentroid(openPts, 1.18);
+    const lotAreaM2 = polyArea(lotPts);
+    if (lotAreaM2 < 25) continue;
+    features.push({
+      type: "Feature",
+      properties: { base: 0, top: 0.25, color: "#d6d1c6" },
+      geometry: { type: "Polygon", coordinates: [toLLRing(lotPts)] },
+    });
+
+    const road = nearestRoadInfo(c, roadInfos);
+    const targetH = Math.min(b.heightM, heightLimitM);
+    const targetFloors = Math.max(1, Math.floor(targetH / floorM));
+    const gfaBudget = disabledRules.has("FAR") ? Infinity : RULES.FAR_MAX * lotAreaM2;
+
+    // Compute compliant floor plates obeying the exact same ย.9 rules as our subject building.
+    const floorPlates: { z0: number; z1: number; pts: Pt[]; areaM2: number }[] = [];
+    let gfaM2 = 0;
+
+    for (let f = 0; f < targetFloors; f++) {
+      const z0 = f * floorM;
+      const z1 = (f + 1) * floorM;
+      if (z1 > heightLimitM + 1e-6) break;
+
+      const sideM = disabledRules.has("SIDE_REAR_SETBACK") ? 0 : sideSetbackAt(z1, buildingType, RULES);
+      const roadM = roadSideSetback(road.widthM, z1, RULES, disabledRules);
+      const plate = insetParcelPoly(lotPts, sideM, roadM, road.awayX, road.awayY);
+      if (!plate) break;
+
+      const plateArea = polyArea(plate);
+      if (plateArea < 20) break;
+
+      const nextGfa = gfaM2 + plateArea;
+      if (nextGfa > gfaBudget) break;
+
+      floorPlates.push({ z0, z1, pts: plate, areaM2: plateArea });
+      gfaM2 = nextGfa;
+    }
+
+    if (floorPlates.length === 0) continue;
+    const actualH = floorPlates[floorPlates.length - 1].z1;
+    const topPlate = floorPlates[floorPlates.length - 1].pts;
+
+    if (actualH >= 19.2 && seed > 0.35) {
+      const glassColor = GLASS_TOWER_COLORS[Math.floor(seed * GLASS_TOWER_COLORS.length) % GLASS_TOWER_COLORS.length];
+      // Foreground buildings show every 3.2 m floor slab + setback step; distant ones group into 2-floor bands.
+      const stride = dist < 220 ? 1 : 2;
+      for (let i = 0; i < floorPlates.length; i += stride) {
+        const first = floorPlates[i];
+        const last = floorPlates[Math.min(floorPlates.length - 1, i + stride - 1)];
+        const ring = toLLRing(first.pts);
+        const slab = Math.min(0.42, (last.z1 - first.z0) * 0.14);
+        features.push({
+          type: "Feature",
+          properties: { base: first.z0, top: last.z1 - slab, color: glassColor },
+          geometry: { type: "Polygon", coordinates: [ring] },
+        });
+        features.push({
+          type: "Feature",
+          properties: { base: last.z1 - slab, top: last.z1, color: SLAB_LIGHT },
+          geometry: { type: "Polygon", coordinates: [ring] },
+        });
+      }
+      features.push({
+        type: "Feature",
+        properties: { base: actualH, top: actualH + 2.2, color: ROOF_DARK },
+        geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(topPlate, 0.58))] },
+      });
+    } else if (actualH >= 9.6) {
+      const wallColor = BRICK_BUILDING_COLORS[Math.floor(seed * BRICK_BUILDING_COLORS.length) % BRICK_BUILDING_COLORS.length];
+      // Render per-floor tiers so every 9 m / 23 m / sky-plane setback step is visible.
+      for (let i = 0; i < floorPlates.length; i++) {
+        const fp = floorPlates[i];
+        const ring = toLLRing(fp.pts);
+        const color = i === 0 ? "#5e646e" : wallColor;
+        const slab = 0.28;
+        features.push({
+          type: "Feature",
+          properties: { base: Math.max(0.25, fp.z0), top: fp.z1 - slab, color },
+          geometry: { type: "Polygon", coordinates: [ring] },
+        });
+        features.push({
+          type: "Feature",
+          properties: { base: fp.z1 - slab, top: fp.z1, color: SLAB_LIGHT },
+          geometry: { type: "Polygon", coordinates: [ring] },
+        });
+      }
+      features.push({
+        type: "Feature",
+        properties: { base: actualH, top: actualH + 1.8, color: ROOF_DARK },
+        geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(topPlate, 0.45))] },
+      });
+    } else {
+      const wallColor = WARM_STUCCO_COLORS[Math.floor(seed * WARM_STUCCO_COLORS.length) % WARM_STUCCO_COLORS.length];
+      const roofColor = seed > 0.5 ? ROOF_TERRA : ROOF_DARK;
+      for (const fp of floorPlates) {
+        features.push({
+          type: "Feature",
+          properties: { base: Math.max(0.25, fp.z0), top: fp.z1, color: wallColor },
+          geometry: { type: "Polygon", coordinates: [toLLRing(fp.pts)] },
+        });
+      }
+      features.push({
+        type: "Feature",
+        properties: { base: actualH, top: actualH + 1.1, color: roofColor },
+        geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(topPlate, 0.85))] },
+      });
+      features.push({
+        type: "Feature",
+        properties: { base: actualH + 1.1, top: actualH + 2.0, color: roofColor },
+        geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(topPlate, 0.55))] },
+      });
+    }
+  }
+  return { type: "FeatureCollection", features };
+}
+
+function buildRoadFeatures(roads: Road[]): FeatureCollection<LineString> {
+  return {
+    type: "FeatureCollection",
+    features: roads.map((r) => {
+      const widthM = r.widthM ?? (r.highway ? HIGHWAY_DEFAULT_WIDTH[r.highway] : undefined) ?? 8.5;
+      return {
+        type: "Feature",
+        properties: { name: r.name ?? "", widthM, highway: r.highway ?? "residential" },
+        geometry: { type: "LineString", coordinates: r.coords.map((p) => [p.lon, p.lat]) },
+      };
+    }),
+  };
+}
+
+// Distant 360-degree skyline silhouette towers along the horizon (520m - 840m radius),
+// capped by the same HEIGHT_CAP_M (80 m) and stepped at HIGH_RISE_HEIGHT_M (23 m) when active.
+function buildHorizonSkyline(centerPt: Pt, disabledRules: ReadonlySet<RuleId>): Feature<Polygon>[] {
+  const features: Feature<Polygon>[] = [];
+  const count = 40;
+  const maxH = disabledRules.has("HEIGHT_CAP") ? MAX_SEARCH_HEIGHT_M : RULES.HEIGHT_CAP_M;
+  const floorM = RULES.FLOOR_TO_FLOOR_M;
+  for (let i = 0; i < count; i++) {
+    const ang = (i * 2 * Math.PI) / count + hash2D(i, 7.1) * 0.12;
+    const rad = 520 + hash2D(i * 1.9, 3.3) * 300;
+    const cx = centerPt.x + Math.cos(ang) * rad;
+    const cy = centerPt.y + Math.sin(ang) * rad;
+    const w = 26 + hash2D(cx, cy) * 28;
+    const d = 22 + hash2D(cy, cx) * 24;
+    const rawH = 25.6 + Math.floor(hash2D(i * 3.7, rad) * 18) * floorM;
+    const h = Math.min(rawH, maxH);
+    const color = SKYLINE_COLORS[i % SKYLINE_COLORS.length];
+    const body = orientedRect(cx, cy, w, d, ang);
+    const podiumTop = Math.min(h, RULES.HIGH_RISE_HEIGHT_M);
+    features.push({
+      type: "Feature",
+      properties: { base: 0, top: podiumTop, color },
+      geometry: { type: "Polygon", coordinates: [toLLRing(body)] },
+    });
+    if (h > podiumTop) {
+      // High-rise setback step above 23 m (S03 / F05)
+      const upperScale = disabledRules.has("SIDE_REAR_SETBACK") ? 1.0 : 0.72;
+      features.push({
+        type: "Feature",
+        properties: { base: podiumTop, top: h, color: "#657f94" },
+        geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(body, upperScale))] },
+      });
+    }
+  }
+  return features;
+}
+
+export type TrafficAgent = {
+  a: Pt;
+  dx: number;
+  dy: number;
+  segLen: number;
+  laneX: number;
+  laneY: number;
+  dir: number;
+  phase: number;
+  speedMps: number;
+  isBus: boolean;
+  color: string;
+  carLen: number;
+  carWid: number;
+};
+
+// Compute live moving vehicle polygons at elapsedSec seconds.
+export function buildTrafficFC(agents: TrafficAgent[], elapsedSec: number): FeatureCollection<Polygon> {
+  const features: Feature<Polygon>[] = [];
+  for (const ag of agents) {
+    const raw = ag.phase + (elapsedSec * ag.speedMps) / ag.segLen;
+    const t = ag.dir >= 0 ? raw - Math.floor(raw) : 1 - (raw - Math.floor(raw));
+    const cx = ag.a.x + ag.dx * t + ag.laneX;
+    const cy = ag.a.y + ag.dy * t + ag.laneY;
+    const angle = ag.dir >= 0 ? Math.atan2(ag.dy, ag.dx) : Math.atan2(-ag.dy, -ag.dx);
+
+    features.push({
+      type: "Feature",
+      properties: { base: 0.15, top: ag.isBus ? 2.6 : 0.95, color: ag.color },
+      geometry: { type: "Polygon", coordinates: [toLLRing(orientedRect(cx, cy, ag.carLen, ag.carWid, angle))] },
+    });
+    if (!ag.isBus) {
+      const cabX = cx - Math.cos(angle) * 0.25;
+      const cabY = cy - Math.sin(angle) * 0.25;
+      features.push({
+        type: "Feature",
+        properties: { base: 0.95, top: 1.55, color: "#323946" },
+        geometry: { type: "Polygon", coordinates: [toLLRing(orientedRect(cabX, cabY, 2.1, 1.5, angle))] },
+      });
+    }
+  }
+  return { type: "FeatureCollection", features };
+}
+
+// Generate animated low-poly 3D traffic agents, zebra crosswalks, and streetlights along roads.
+function buildRoadLifeFeatures(
+  roads: Road[],
+  centerPt: Pt,
+  plotPoly: Pt[] | null,
+): { traffic: TrafficAgent[]; crosswalks: FeatureCollection<Polygon>; streetlights: FeatureCollection<Polygon> } {
+  const traffic: TrafficAgent[] = [];
+  const crosswalks: Feature<Polygon>[] = [];
+  const streetlights: Feature<Polygon>[] = [];
+
+  for (let ri = 0; ri < roads.length; ri++) {
+    const r = roads[ri];
+    const pts = llToPtRing(r.coords);
+    const widthM = r.widthM ?? (r.highway ? HIGHWAY_DEFAULT_WIDTH[r.highway] : undefined) ?? 8.5;
+    const laneOffset = Math.max(1.6, widthM * 0.24);
+    const curbOffset = widthM * 0.5 + 0.9;
+
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i], b = pts[i + 1];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const len = Math.hypot(dx, dy);
+      if (len < 16) continue;
+      const angle = Math.atan2(dy, dx);
+      const ux = dx / len, uy = dy / len;
+      const nx = -uy, ny = ux;
+
+      const midDist = Math.hypot((a.x + b.x) / 2 - centerPt.x, (a.y + b.y) / 2 - centerPt.y);
+
+      if (widthM >= 7.5 && len > 28 && midDist < 260) {
+        const cwCenter = { x: a.x + ux * 6.5, y: a.y + uy * 6.5 };
+        if (!plotPoly || !pointInPoly(cwCenter, plotPoly)) {
+          const stripes = Math.max(3, Math.floor(widthM / 1.8));
+          for (let s = 0; s < stripes; s++) {
+            const off = (s - (stripes - 1) / 2) * 1.5;
+            const stripe = orientedRect(cwCenter.x + nx * off, cwCenter.y + ny * off, 2.4, 0.65, angle);
+            crosswalks.push({
+              type: "Feature",
+              properties: { base: 0, top: 0.06, color: "#f4f4f0" },
+              geometry: { type: "Polygon", coordinates: [toLLRing(stripe)] },
+            });
+          }
+        }
+      }
+
+      const carCount = Math.min(midDist < 260 ? 4 : 2, Math.floor(len / 44));
+      for (let c = 1; c <= carCount; c++) {
+        const phase = c / (carCount + 1);
+        const side = c % 2 === 0 ? 1 : -1;
+        const laneX = nx * laneOffset * side;
+        const laneY = ny * laneOffset * side;
+        const cx = a.x + dx * phase + laneX;
+        const cy = a.y + dy * phase + laneY;
+        if (plotPoly && pointInPoly({ x: cx, y: cy }, plotPoly)) continue;
+
+        const seed = hash2D(cx * 0.31, cy * 0.27);
+        const isBus = seed > 0.85 && widthM >= 9;
+        traffic.push({
+          a,
+          dx,
+          dy,
+          segLen: len,
+          laneX,
+          laneY,
+          dir: side,
+          phase,
+          speedMps: isBus ? 5.5 : 7.5 + seed * 5.0,
+          isBus,
+          color: isBus ? "#f5b82e" : VEHICLE_COLORS[Math.floor(seed * VEHICLE_COLORS.length) % VEHICLE_COLORS.length],
+          carLen: isBus ? 7.8 : 4.2,
+          carWid: isBus ? 2.2 : 1.8,
+        });
+      }
+
+      if (midDist < 230) {
+        const lightSteps = Math.min(4, Math.floor(len / 34));
+        for (let l = 1; l <= lightSteps; l++) {
+          const t = (l - 0.5) / lightSteps;
+          const lx = a.x + dx * t + nx * curbOffset * (l % 2 === 0 ? 1 : -1);
+          const ly = a.y + dy * t + ny * curbOffset * (l % 2 === 0 ? 1 : -1);
+          if (plotPoly && pointInPoly({ x: lx, y: ly }, plotPoly)) continue;
+          streetlights.push({
+            type: "Feature",
+            properties: { base: 0, top: 4.5, color: "#3d424b" },
+            geometry: { type: "Polygon", coordinates: [toLLRing(regularPolygon(lx, ly, 0.16, 4, 0))] },
+          });
+          streetlights.push({
+            type: "Feature",
+            properties: { base: 4.5, top: 4.9, color: "#ffe699" },
+            geometry: { type: "Polygon", coordinates: [toLLRing(regularPolygon(lx, ly, 0.35, 4, 0))] },
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    traffic,
+    crosswalks: { type: "FeatureCollection", features: crosswalks },
+    streetlights: { type: "FeatureCollection", features: streetlights },
+  };
+}
+
+function buildGrassFeatures(
+  greens: GreenArea[],
+  buildingPolys: Pt[][],
+  roadPolys: Pt[][],
+  centerPt: Pt,
+  plotPts: Pt[] | null,
+): { grass: FeatureCollection<Polygon>; syntheticGreens: GreenArea[] } {
+  const features: Feature<Polygon>[] = [];
+  const syntheticGreens: GreenArea[] = [];
+
+  for (const g of greens) {
+    if (g.coords.length < 3) continue;
+    const pts = llToPtRing(g.coords);
+    features.push({
+      type: "Feature",
+      properties: { base: 0, top: 0.25, color: "#cfc9be", name: "park-curb" },
+      geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(pts, 1.08))] },
+    });
+    features.push({
+      type: "Feature",
+      properties: { base: 0.25, top: 0.42, color: "#6fb844", name: g.name ?? "" },
+      geometry: { type: "Polygon", coordinates: [closeLLRing(g.coords)] },
+    });
+  }
+
+  // Fill open pockets near the core with landscaped stone-curbed pocket parks
+  for (let gx = -160; gx <= 160; gx += 40) {
+    for (let gy = -160; gy <= 160; gy += 40) {
+      const cx = centerPt.x + gx;
+      const cy = centerPt.y + gy;
+      const cand = { x: cx, y: cy };
+      if (plotPts && pointInPoly(cand, plotPts)) continue;
+      if (insideAnyPoly(cand, buildingPolys) || nearAnyRoad(cand, roadPolys, 15)) continue;
+      const r = 10 + hash2D(cx, cy) * 5;
+      const parkPts = [
+        { x: cx - r, y: cy - r },
+        { x: cx + r, y: cy - r },
+        { x: cx + r, y: cy + r },
+        { x: cx - r, y: cy + r },
+      ];
+      if (parkPts.some((p) => insideAnyPoly(p, buildingPolys) || nearAnyRoad(p, roadPolys, 6.5))) continue;
+      if (plotPts && parkPts.some((p) => pointInPoly(p, plotPts))) continue;
+
+      syntheticGreens.push({ kind: "green", coords: parkPts.map(utm47NToLonLat), name: "Pocket Park" });
+      features.push({
+        type: "Feature",
+        properties: { base: 0, top: 0.25, color: "#d4cfc4", name: "park-curb" },
+        geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(parkPts, 1.12))] },
+      });
+      features.push({
+        type: "Feature",
+        properties: { base: 0.25, top: 0.42, color: "#6cb540", name: "park-grass" },
+        geometry: { type: "Polygon", coordinates: [toLLRing(parkPts)] },
+      });
+    }
+  }
+
+  // Landscaped plot lawn
+  if (plotPts && plotPts.length >= 3) {
+    features.push({
+      type: "Feature",
+      properties: { base: 0, top: 0.22, color: "#84c956", name: "plot-lawn" },
+      geometry: { type: "Polygon", coordinates: [toLLRing(plotPts)] },
+    });
+  }
+
+  return { grass: { type: "FeatureCollection", features }, syntheticGreens };
+}
+
+function scatterTreesAndBushes(
+  roads: Road[],
+  greens: GreenArea[],
+  buildingPolys: Pt[][],
+  centerPt: Pt,
+  plotPoly: Pt[] | null,
+  explicitTrees: { pt: Pt }[],
+): { trees: { pt: Pt }[]; bushes: FeatureCollection<Polygon> } {
+  const trees: { pt: Pt }[] = [...explicitTrees];
+  const bushFeatures: Feature<Polygon>[] = [];
+  const roadPolys = roads.map((r) => llToPtRing(r.coords));
+  const blockedPolys = plotPoly ? [...buildingPolys, plotPoly] : buildingPolys;
+
+  for (const r of roads) {
+    const pts = llToPtRing(r.coords);
+    const widthM = r.widthM ?? (r.highway ? HIGHWAY_DEFAULT_WIDTH[r.highway] : undefined) ?? 8.5;
+    const offset = widthM / 2 + 2.4;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i], b = pts[i + 1];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const len = Math.hypot(dx, dy);
+      if (len < 14) continue;
+      const midDist = Math.hypot((a.x + b.x) / 2 - centerPt.x, (a.y + b.y) / 2 - centerPt.y);
+      const nx = -dy / len, ny = dx / len;
+      const steps = Math.min(midDist < 240 ? 6 : 3, Math.floor(len / (midDist < 240 ? 24 : 50)));
+      for (let s = 1; s <= steps; s++) {
+        const t = s / (steps + 1);
+        const mx = a.x + dx * t, my = a.y + dy * t;
+        for (const sign of [1, -1]) {
+          const seed = hash2D(mx + sign * 3.1, my);
+          if (seed < 0.38) continue;
+          const cand = { x: mx + nx * offset * sign, y: my + ny * offset * sign };
+          if (!insideAnyPoly(cand, blockedPolys) && !nearAnyRoad(cand, roadPolys, widthM * 0.48)) {
+            if (seed > 0.5) {
+              trees.push({ pt: cand });
+            } else if (midDist < 240) {
+              bushFeatures.push({
+                type: "Feature",
+                properties: { base: 0, top: 1.25, color: "#5da140" },
+                geometry: { type: "Polygon", coordinates: [toLLRing(regularPolygon(cand.x, cand.y, 1.0, 6, seed))] },
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (const g of greens) {
+    const pts = llToPtRing(g.coords);
+    if (pts.length < 3) continue;
+    const c = polyCentroid(pts);
+    const count = Math.hypot(c.x - centerPt.x, c.y - centerPt.y) < 250 ? 6 : 3;
+    for (let k = 0; k < count; k++) {
+      const ang = k * 1.15 + hash2D(c.x, k) * 0.6;
+      const rad = 4 + hash2D(k, c.y) * 11;
+      const cand = { x: c.x + Math.cos(ang) * rad, y: c.y + Math.sin(ang) * rad };
+      if (pointInPoly(cand, pts) && !insideAnyPoly(cand, blockedPolys) && !nearAnyRoad(cand, roadPolys, 5)) {
+        if (k % 2 === 0) {
+          trees.push({ pt: cand });
+        } else {
+          bushFeatures.push({
+            type: "Feature",
+            properties: { base: 0.25, top: 1.45, color: "#68b048" },
+            geometry: { type: "Polygon", coordinates: [toLLRing(regularPolygon(cand.x, cand.y, 1.1, 5, ang))] },
+          });
+        }
+      }
+    }
+  }
+
+  return { trees, bushes: { type: "FeatureCollection", features: bushFeatures } };
+}
+
+// Generate a wide ~900m x 900m procedural polygon 3D city around centerPt.
+// If realSite is provided, real OSM/fallback features occupy the core and the procedural city
+// seamlessly fills the surrounding aerial horizon without overlapping real features or the plot.
+function buildMergedCityData(centerPt: Pt, plotPoly: Pt[] | null, realSite: SiteData | null): SiteData {
+  const hasReal = realSite !== null && (realSite.buildings.length > 0 || realSite.roads.length > 0);
+  const buildings: Building[] = hasReal ? [...realSite!.buildings] : [];
+  const roads: Road[] = hasReal ? [...realSite!.roads] : [];
+  const greens: GreenArea[] = hasReal ? [...(realSite!.greens ?? [])] : [];
+  const trees: { kind: "tree"; coord: LL }[] = hasReal ? [...(realSite!.trees ?? [])] : [];
+
+  const realBuildingPolys = buildings.filter((b) => b.coords.length >= 3).map((b) => llToPtRing(b.coords));
+  const realRoadPolys = roads.map((r) => llToPtRing(r.coords));
+
+  // Bounding box of real site so procedural streets/blocks surround it cleanly
+  let coreMinX = centerPt.x - 45, coreMaxX = centerPt.x + 45;
+  let coreMinY = centerPt.y - 45, coreMaxY = centerPt.y + 45;
+  if (hasReal) {
+    for (const poly of realBuildingPolys) {
+      for (const p of poly) {
+        if (p.x < coreMinX) coreMinX = p.x;
+        if (p.x > coreMaxX) coreMaxX = p.x;
+        if (p.y < coreMinY) coreMinY = p.y;
+        if (p.y > coreMaxY) coreMaxY = p.y;
+      }
+    }
+  }
+  const inRealCore = (x: number, y: number) =>
+    hasReal && x > coreMinX - 16 && x < coreMaxX + 16 && y > coreMinY - 16 && y < coreMaxY + 16;
+
+  // Wide city street grid (-440m to +440m)
+  const span = 460;
+  const gridOffsets = [-420, -340, -260, -180, -100, -44, 44, 100, 180, 260, 340, 420];
+  for (const off of gridOffsets) {
+    // Skip procedural roads that cut through the real OSM core
+    const isCoreLine = hasReal && Math.abs(off) < 120;
+    const isAvenue = Math.abs(off) === 100 || Math.abs(off) === 260;
+    const widthM = isAvenue ? 14 : 8.5;
+    const highway = isAvenue ? "secondary" : "residential";
+
+    if (!isCoreLine) {
+      roads.push({
+        kind: "road",
+        coords: [utm47NToLonLat({ x: centerPt.x - span, y: centerPt.y + off }), utm47NToLonLat({ x: centerPt.x + span, y: centerPt.y + off })],
+        name: null,
+        widthM,
+        widthSource: "tag",
+        highway,
+      });
+      roads.push({
+        kind: "road",
+        coords: [utm47NToLonLat({ x: centerPt.x + off, y: centerPt.y - span }), utm47NToLonLat({ x: centerPt.x + off, y: centerPt.y + span })],
+        name: null,
+        widthM,
+        widthSource: "tag",
+        highway,
+      });
+    }
+  }
+
+  // City blocks across the full aerial view (-380m to +380m)
+  const cells = [-380, -300, -220, -140, -72, 0, 72, 140, 220, 300, 380];
+  for (const gx of cells) {
+    for (const gy of cells) {
+      if (gx === 0 && gy === 0) continue;
+      const bx = centerPt.x + gx;
+      const by = centerPt.y + gy;
+      if (inRealCore(bx, by)) continue;
+
+      const seed = hash2D(gx * 1.7 + 3, gy * 2.3 + 5);
+
+      // ~26% of city blocks are lush green parks with trees
+      if (seed < 0.26) {
+        const parkPts = [
+          { x: bx - 22, y: by - 22 },
+          { x: bx + 22, y: by - 22 },
+          { x: bx + 22, y: by + 22 },
+          { x: bx - 22, y: by + 22 },
+        ];
+        if (plotPoly && parkPts.some((p) => pointInPoly(p, plotPoly))) continue;
+        if (parkPts.some((p) => insideAnyPoly(p, realBuildingPolys) || nearAnyRoad(p, realRoadPolys, 8))) continue;
+        greens.push({ kind: "green", coords: parkPts.map(utm47NToLonLat), name: "City Park" });
+        for (let tx = -12; tx <= 12; tx += 12) {
+          for (let ty = -12; ty <= 12; ty += 12) {
+            if (hash2D(bx + tx, by + ty) > 0.35) {
+              trees.push({ kind: "tree", coord: utm47NToLonLat({ x: bx + tx, y: by + ty }) });
+            }
+          }
+        }
+        continue;
+      }
+
+      // Otherwise 1 or 2 polygon 3D buildings per block
+      const subOffsets = seed > 0.58
+        ? [{ dx: -12, dy: -2, w: 18, d: 30 }, { dx: 13, dy: 3, w: 16, d: 24 }]
+        : [{ dx: 0, dy: 0, w: 30, d: 26 }];
+      for (const s of subOffsets) {
+        const hSeed = hash2D(bx + s.dx, by + s.dy);
+        const h = 9 + Math.floor(hSeed * 38);
+        const rx = s.w / 2, ry = s.d / 2;
+        const pts = [
+          { x: bx + s.dx - rx, y: by + s.dy - ry },
+          { x: bx + s.dx + rx, y: by + s.dy - ry },
+          { x: bx + s.dx + rx, y: by + s.dy + ry },
+          { x: bx + s.dx - rx, y: by + s.dy + ry },
+        ];
+        if (plotPoly && pts.some((p) => pointInPoly(p, plotPoly))) continue;
+        if (pts.some((p) => insideAnyPoly(p, realBuildingPolys) || nearAnyRoad(p, realRoadPolys, 8))) continue;
+        buildings.push({
+          kind: "building",
+          coords: [...pts, pts[0]].map(utm47NToLonLat),
+          heightM: h,
+          heightSource: "assumed",
+        });
+      }
+    }
+  }
+
+  return { buildings, roads, greens, trees };
+}
+
+export type CitySceneFCs = {
+  buildings: FeatureCollection<Polygon>;
+  roads: FeatureCollection<LineString>;
+  grass: FeatureCollection<Polygon>;
+  trees: FeatureCollection<Polygon>;
+  vehicles: FeatureCollection<Polygon>;
+  traffic: TrafficAgent[];
+  crosswalks: FeatureCollection<Polygon>;
+  props: FeatureCollection<Polygon>;
+};
+
+export function buildCityScene(opts: {
+  site: SiteData | null;
+  plotRing: LL[] | null;
+  center: LL;
+  buildingType?: BuildingType;
+  disabledRules?: ReadonlySet<RuleId>;
+}): CitySceneFCs {
+  const plotPts = opts.plotRing ? llToPtRing(opts.plotRing) : null;
+  const centerPt = plotPts ? polyCentroid(plotPts) : lonLatToUtm47N(opts.center);
+  const buildingType = opts.buildingType ?? "condo";
+  const disabledRules = opts.disabledRules ?? new Set<RuleId>();
+
+  const data = buildMergedCityData(centerPt, plotPts, opts.site);
+
+  const buildingPolys = data.buildings.filter((b) => b.coords.length >= 3).map((b) => llToPtRing(b.coords));
+  const roadPolys = data.roads.map((r) => llToPtRing(r.coords));
+  const { grass, syntheticGreens } = buildGrassFeatures(data.greens ?? [], buildingPolys, roadPolys, centerPt, plotPts);
+  const allGreens = [...(data.greens ?? []), ...syntheticGreens];
+
+  const explicitTrees = (data.trees ?? []).map((t) => ({ pt: lonLatToUtm47N(t.coord) }));
+  const { trees, bushes } = scatterTreesAndBushes(data.roads, allGreens, buildingPolys, centerPt, plotPts, explicitTrees);
+  const { traffic, crosswalks, streetlights } = buildRoadLifeFeatures(data.roads, centerPt, plotPts);
+  const cityBuildings = buildBuildingFeatures(data.buildings, data.roads, centerPt, buildingType, disabledRules);
+  const skyline = buildHorizonSkyline(centerPt, disabledRules);
+
+  return {
+    buildings: { type: "FeatureCollection", features: [...cityBuildings.features, ...skyline] },
+    roads: buildRoadFeatures(data.roads),
+    grass,
+    trees: buildTreeFeatures(trees),
+    vehicles: buildTrafficFC(traffic, 0),
+    traffic,
+    crosswalks,
+    props: { type: "FeatureCollection", features: [...bushes.features, ...streetlights.features] },
+  };
+}
+
+export function buildDesignScene(
+  design: Design | undefined,
+  plotRing: LL[] | null,
+): { extrusions: FeatureCollection<Polygon>; plotTrees: FeatureCollection<Polygon> } {
+  if (!design) {
+    return {
+      extrusions: { type: "FeatureCollection", features: [] },
+      plotTrees: { type: "FeatureCollection", features: [] },
+    };
+  }
+
+  const isA = design.id === "A";
+  const facadeColor = isA ? "#2b7a78" : "#c76f34";
+  const features: Feature<Polygon>[] = [];
+
+  for (let fi = 0; fi < design.floors.length; fi++) {
+    const f = design.floors[fi];
+    const slabH = Math.min(0.38, (f.zTopM - f.zBottomM) * 0.14);
+    const facadeTop = f.zTopM - slabH;
+    const isTop = fi === design.floors.length - 1;
+
+    for (const p of f.plate) {
+      const rings = [p.outer, ...p.holes].map((r) => toLLRing(r));
+      features.push({
+        type: "Feature",
+        properties: { id: design.id, base: f.zBottomM, top: facadeTop, color: facadeColor },
+        geometry: { type: "Polygon", coordinates: rings },
+      });
+      features.push({
+        type: "Feature",
+        properties: { id: design.id, base: facadeTop, top: f.zTopM, color: SLAB_LIGHT },
+        geometry: { type: "Polygon", coordinates: rings },
+      });
+      if (isTop && p.outer.length >= 3) {
+        const crown = scalePolyFromCentroid(p.outer, 0.55);
+        features.push({
+          type: "Feature",
+          properties: { id: design.id, base: f.zTopM, top: f.zTopM + 1.6, color: ROOF_DARK },
+          geometry: { type: "Polygon", coordinates: [toLLRing(crown)] },
+        });
+      }
+    }
+  }
+
+  const treePts: { pt: Pt; heightM: number; radiusM: number }[] = [];
+  if (plotRing && plotRing.length >= 3 && design.floors.length > 0) {
+    const plotPts = llToPtRing(plotRing);
+    const groundPolys = design.floors[0].plate.map((p) => p.outer);
+    const c = polyCentroid(plotPts);
+    for (const corner of plotPts) {
+      const cand = { x: corner.x + (c.x - corner.x) * 0.14, y: corner.y + (c.y - corner.y) * 0.14 };
+      if (pointInPoly(cand, plotPts) && !insideAnyPoly(cand, groundPolys)) {
+        treePts.push({ pt: cand, heightM: 5.8, radiusM: 2.0 });
+      }
+    }
+  }
+
+  return {
+    extrusions: { type: "FeatureCollection", features },
+    plotTrees: buildTreeFeatures(treePts),
+  };
+}

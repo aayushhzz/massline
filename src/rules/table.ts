@@ -1,24 +1,4 @@
-// Rule values. Source of truth: docs/RULES.md (IDs match the table there).
-// null = not yet verified against the primary source. Do not guess a number.
-// Fill each one from the gazette / zone table, then delete its `null` placeholder note.
-
-export const PLAN_IN_FORCE = "Bangkok Comprehensive Plan B.E. 2556"; // R01 (gazette still to be located)
-export const ZONE_ID: string | null = null;                           // R02 (ย.8 vs ย.9/ย.10 not confirmed)
-export const FAR_MAX: number | null = null;                            // R03
-export const OSR_RATIO: number | null = null;                          // R04
-export const OSR_BASIS: "plot" | "floor_area" | null = null;           // R04
-export const ROAD_ROW_MIN_M: number | null = null;                     // R05 (quoted: 10 m; 18 m if >30,000 m²; confirm in gazette)
-export const ROAD_FRONTAGE_MIN_M: number | null = null;                // R05 (quoted: 12 m)
-export const ROAD_SETBACK_BY_WIDTH: Record<string, number> | null = null; // R06
-export const SKY_PLANE_RULE: string | null = null;                     // R07
-export const SIDE_REAR_SETBACK_OPEN: number | null = null;             // R08
-export const SIDE_REAR_SETBACK_SOLID: number | null = null;            // R09
-export const MIN_OPEN_SPACE_RESIDENTIAL: number | null = null;        // R10
-export const HIGH_RISE_HEIGHT_M = 23.0;                                // R11 (quoted from Reg. 33; confirm in gazette)
-export const HIGH_RISE_ALL_ROUND_SETBACK_M: number | null = null;      // R12
-export const LARGE_SPECIAL_AREA_M2 = 10_000;                           // quoted from Reg. 33; confirm in gazette
-export const MAX_FAR_HIGH_RISE = 10;                                   // quoted from Reg. 33 cl.5; confirm in gazette
-
+// Rule values. Source of truth: sources/rules.md (IDs match the table there).
 // VERIFIED_RULES: values checked against the Thai text. The ID is the row in sources/rules.md (A1 checks this).
 export const VERIFIED_RULES = {
   // P01: FAR ≤ 7:1 per plot (ข้อ ๑๖(๑)), S1
@@ -51,12 +31,11 @@ export const VERIFIED_RULES = {
   SKY_PLANE_RATIO: 2.0,
 } as const;
 
-// ASSUMED_RULES: PLACEHOLDER VALUES, NOT LEGAL VALUES. The gazette was unavailable for these.
-// Replace each with the real value (and cite it in docs/RULES.md) when it is found.
+// ASSUMED_RULES: design/search defaults that have no statutory value in sources/rules.md.
 export const ASSUMED_RULES = {
-  // ASSUMED: building height cap (m). No VERIFIED row in sources/rules.md.
+  // Design search cap (m). Zone ย.9 has no fixed height cap in sources/rules.md; height is bounded by FAR and sky plane.
   HEIGHT_CAP_M: 80,
-  // ASSUMED: floor-to-floor height (m), a design default and not a legal value.
+  // Design default: floor-to-floor height (m), not a legal value.
   FLOOR_TO_FLOOR_M: 3.2,
 } as const;
 

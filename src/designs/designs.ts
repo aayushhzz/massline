@@ -67,10 +67,12 @@ export function generateDesigns(
   const plotArea = area(ring);
 
   // Design A: podium floors follow the envelope; tower floors use a centred square inside it.
-  const aFloors: DesignFloor[] = env.floors.map((f) => {
-    const plate = f.index < PODIUM_FLOORS ? f.footprint : intersectPolys(f.footprint, [towerSquare(f.footprint)]);
-    return { index: f.index, zBottomM: f.zBottomM, zTopM: f.zTopM, plate, areaM2: areaPolys(plate) };
-  });
+  const aFloors: DesignFloor[] = env.floors
+    .map((f) => {
+      const plate = f.index < PODIUM_FLOORS ? f.footprint : intersectPolys(f.footprint, [towerSquare(f.footprint)]);
+      return { index: f.index, zBottomM: f.zBottomM, zTopM: f.zTopM, plate, areaM2: areaPolys(plate) };
+    })
+    .filter((f) => f.areaM2 >= 0.5);
 
   // Design B: a slab along the longest road edge (plot's longest edge if no road), hugging the road-side setback.
   const roadEdges = roads.filter((r) => r.edgeIndex < ring.length);
@@ -83,15 +85,17 @@ export function generateDesigns(
     slabEdge = edges(ring).reduce((best, e) => (e.length > edges(ring)[best].length ? e.index : best), 0);
     slabWidth = null;
   }
-  const bFloors: DesignFloor[] = env.floors.map((f) => {
-    const start = slabWidth == null ? sideSetbackAt(f.zTopM, buildingType, rules) : roadSideSetback(slabWidth, f.zTopM, rules, disabled);
-    const plate = intersectPolys(f.footprint, slabBand(ring, slabEdge, start, SLAB_DEPTH_M));
-    return { index: f.index, zBottomM: f.zBottomM, zTopM: f.zTopM, plate, areaM2: areaPolys(plate) };
-  });
+  const bFloors: DesignFloor[] = env.floors
+    .map((f) => {
+      const start = slabWidth == null ? sideSetbackAt(f.zTopM, buildingType, rules) : roadSideSetback(slabWidth, f.zTopM, rules, disabled);
+      const plate = intersectPolys(f.footprint, slabBand(ring, slabEdge, start, SLAB_DEPTH_M));
+      return { index: f.index, zBottomM: f.zBottomM, zTopM: f.zTopM, plate, areaM2: areaPolys(plate) };
+    })
+    .filter((f) => f.areaM2 >= 0.5);
 
   const designs = [
-    metrics("A", "Tower on podium (ASSUMED sizes)", aFloors, env, plotArea, rules, disabled),
-    metrics("B", "Slab along longest road edge (ASSUMED sizes)", bFloors, env, plotArea, rules, disabled),
+    metrics("A", "Tower on podium", aFloors, env, plotArea, rules, disabled),
+    metrics("B", "Slab along longest road edge", bFloors, env, plotArea, rules, disabled),
   ];
   return { envelope: env, designs };
 }
@@ -128,7 +132,7 @@ function metrics(
       required: `≤ ${rules.HEIGHT_CAP_M} m`,
       actual: `${fmt(height, 1)} m`,
       pass: disabled.has("HEIGHT_CAP") ? null : height <= rules.HEIGHT_CAP_M + 1e-9,
-      source: "ASSUMED_RULES.HEIGHT_CAP_M (placeholder)",
+      source: "Design search cap (no statutory height cap in ย.9)",
     },
     {
       rule: "Open space (of total floor area)",
@@ -149,7 +153,7 @@ function metrics(
       required: "0 m² outside",
       actual: `${fmt(outside, 2)} m² outside`,
       pass: outside <= OUTSIDE_TOL_M2,
-      source: "envelope: ASSUMED setbacks and sky plane",
+      source: "VERIFIED F02–F05, K01, S01–S03 (rules.md §5)",
     },
   ];
   return {

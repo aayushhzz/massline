@@ -13,8 +13,10 @@ export const ASSUMED_LANE_WIDTH_M = 3.5;
 export type BBox = { south: number; west: number; north: number; east: number };
 
 export type Building = { kind: "building"; coords: LL[]; heightM: number; heightSource: "tag" | "levels" | "assumed" };
-export type Road = { kind: "road"; coords: LL[]; name: string | null; widthM: number | null; widthSource: "tag" | "lanes" | "unknown" };
-export type SiteData = { buildings: Building[]; roads: Road[] };
+export type Road = { kind: "road"; coords: LL[]; name: string | null; widthM: number | null; widthSource: "tag" | "lanes" | "unknown"; highway?: string };
+export type GreenArea = { kind: "green"; coords: LL[]; name: string | null };
+export type Tree = { kind: "tree"; coord: LL };
+export type SiteData = { buildings: Building[]; roads: Road[]; greens?: GreenArea[]; trees?: Tree[] };
 
 // Bounding box around the plot plus a margin in metres. The margin is converted with a flat approximation, fine for a query window.
 export function bboxAround(ring: LL[], marginM = 150): BBox {
@@ -41,6 +43,10 @@ export function overpassQuery(b: BBox): string {
     "(",
     `way["building"](${box});`,
     `way["highway"~"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified|service|living_street)$"](${box});`,
+    `way["landuse"~"^(grass|meadow|recreation_ground|forest|village_green)$"](${box});`,
+    `way["leisure"~"^(park|garden|playground)$"](${box});`,
+    `way["natural"~"^(grassland|wood)$"](${box});`,
+    `node["natural"="tree"](${box});`,
     ");",
     "out geom tags;",
   ].join("\n");
@@ -54,19 +60,31 @@ function parseMeters(v: unknown): number | null {
 
 type OsmElement = {
   type?: string;
+  lat?: number;
+  lon?: number;
   tags?: Record<string, string>;
   geometry?: { lat: number; lon: number }[];
 };
+
+const GREEN_LANDUSE = new Set(["grass", "meadow", "recreation_ground", "forest", "village_green"]);
+const GREEN_LEISURE = new Set(["park", "garden", "playground"]);
+const GREEN_NATURAL = new Set(["grassland", "wood"]);
 
 // Parse an Overpass `out geom` response. Unknown or malformed elements are skipped.
 export function parseOverpass(json: unknown): SiteData {
   const elements: OsmElement[] = (json as { elements?: OsmElement[] })?.elements ?? [];
   const buildings: Building[] = [];
   const roads: Road[] = [];
+  const greens: GreenArea[] = [];
+  const trees: Tree[] = [];
   for (const el of elements) {
+    const tags = el.tags ?? {};
+    if (el.type === "node" && tags.natural === "tree" && typeof el.lat === "number" && typeof el.lon === "number") {
+      trees.push({ kind: "tree", coord: { lon: el.lon, lat: el.lat } });
+      continue;
+    }
     if (el.type !== "way" || !el.geometry || el.geometry.length < 2) continue;
     const coords = el.geometry.map((g) => ({ lon: g.lon, lat: g.lat }));
-    const tags = el.tags ?? {};
     if (tags.building) {
       const tagH = parseMeters(tags.height);
       const levels = parseMeters(tags["building:levels"]);
@@ -78,10 +96,15 @@ export function parseOverpass(json: unknown): SiteData {
       const lanes = parseMeters(tags.lanes);
       const widthM = tagW ?? (lanes ? lanes * ASSUMED_LANE_WIDTH_M : null);
       const widthSource = tagW ? "tag" : lanes ? "lanes" : "unknown";
-      roads.push({ kind: "road", coords, name: tags.name ?? null, widthM, widthSource });
+      roads.push({ kind: "road", coords, name: tags.name ?? null, widthM, widthSource, highway: tags.highway });
+    } else if (
+      coords.length >= 3 &&
+      (GREEN_LANDUSE.has(tags.landuse) || GREEN_LEISURE.has(tags.leisure) || GREEN_NATURAL.has(tags.natural))
+    ) {
+      greens.push({ kind: "green", coords, name: tags.name ?? null });
     }
   }
-  return { buildings, roads };
+  return { buildings, roads, greens, trees };
 }
 
 // GeoJSON form used for the offline fallback. Coordinates are [lon, lat].
@@ -94,18 +117,33 @@ export function toGeoJSON(data: SiteData) {
     })),
     ...data.roads.map((r) => ({
       type: "Feature" as const,
-      properties: { kind: "road", name: r.name, widthM: r.widthM, widthSource: r.widthSource },
+      properties: { kind: "road", name: r.name, widthM: r.widthM, widthSource: r.widthSource, highway: r.highway ?? null },
       geometry: { type: "LineString" as const, coordinates: r.coords.map((p) => [p.lon, p.lat]) },
+    })),
+    ...(data.greens ?? []).map((g) => ({
+      type: "Feature" as const,
+      properties: { kind: "green", name: g.name },
+      geometry: { type: "LineString" as const, coordinates: g.coords.map((p) => [p.lon, p.lat]) },
+    })),
+    ...(data.trees ?? []).map((t) => ({
+      type: "Feature" as const,
+      properties: { kind: "tree" },
+      geometry: { type: "Point" as const, coordinates: [t.coord.lon, t.coord.lat] },
     })),
   ];
   return { type: "FeatureCollection" as const, features };
 }
 
 export function fromGeoJSON(gj: unknown): SiteData {
-  const feats = (gj as { features?: { properties: Record<string, unknown>; geometry: { coordinates: number[][] } }[] })?.features ?? [];
-  const data: SiteData = { buildings: [], roads: [] };
+  const feats = (gj as { features?: { properties: Record<string, unknown>; geometry: { coordinates: unknown } }[] })?.features ?? [];
+  const data: SiteData = { buildings: [], roads: [], greens: [], trees: [] };
   for (const f of feats) {
-    const coords = f.geometry.coordinates.map(([lon, lat]) => ({ lon, lat }));
+    if (f.properties.kind === "tree") {
+      const [lon, lat] = f.geometry.coordinates as number[];
+      data.trees!.push({ kind: "tree", coord: { lon, lat } });
+      continue;
+    }
+    const coords = (f.geometry.coordinates as number[][]).map(([lon, lat]) => ({ lon, lat }));
     if (f.properties.kind === "building") {
       data.buildings.push({
         kind: "building",
@@ -120,6 +158,13 @@ export function fromGeoJSON(gj: unknown): SiteData {
         name: (f.properties.name as string) ?? null,
         widthM: f.properties.widthM == null ? null : Number(f.properties.widthM),
         widthSource: f.properties.widthSource as Road["widthSource"],
+        highway: (f.properties.highway as string) ?? undefined,
+      });
+    } else if (f.properties.kind === "green") {
+      data.greens!.push({
+        kind: "green",
+        coords,
+        name: (f.properties.name as string) ?? null,
       });
     }
   }

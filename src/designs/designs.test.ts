@@ -113,4 +113,11 @@ describe("rule toggles change the designs", () => {
     const off = generateDesigns(PLOT, ROADS, "condo", RULES, new Set<RuleId>(["FAR"])).designs[0];
     expect(off.checklist[0].pass).toBeNull();
   });
+
+  it("omits zero-area top floors on narrow-road envelopes", () => {
+    const narrow = generateDesigns(PLOT, [{ edgeIndex: 0, widthM: 6 }], "condo", RULES).designs;
+    for (const d of narrow) {
+      expect(d.floors.every((f) => Math.round(f.areaM2) >= 1)).toBe(true);
+    }
+  });
 });
