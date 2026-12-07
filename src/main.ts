@@ -11,7 +11,7 @@ import { type EnvelopeResult, type BuildingType, type RuleId, sideSetbackAt } fr
 import { setSourceData, type SourceLike } from "./map/source";
 import { buildCityScene, buildDesignScene, buildTrafficFC, mergeCityScenes, type CitySceneFCs, type TrafficAgent } from "./map/city3d";
 import { createStylized3DLayer, type LookMode } from "./map/stylized3d";
-import { applyBasemapTime, createBangkokMapStyle } from "./map/bangkokBasemap";
+import { applyBasemapTime, createBangkokMapStyle, setBasemapBuildingExclusion } from "./map/bangkokBasemap";
 import {
   CINEMATIC_PRESETS,
   DEFAULT_SIM_MINUTES,
@@ -34,8 +34,8 @@ const RULE_LABEL: Record<RuleId, string> = {
   SIDE_REAR_SETBACK: "Side and rear setback",
 };
 import { lonLatToUtm47N, utm47NToLonLat } from "./geometry/projection";
-import { initModel, addVertex, moveVertex, translatePlot, scalePlot, toggleRoad, setRoadWidth, roadsFor, setMode, ROAD_WIDTH_RANGE_M, type LL, type Model } from "./state/model";
-import { bboxAround, clipToBox, loadFallbackSite, loadSite, tileBox, tileGrid, tileKey, tileOf, toGeoJSON, type BBox, type SiteData, type TileId } from "./site/overpass";
+import { initModel, addVertex, moveVertex, translatePlot, scalePlot, toggleRoad, setRoadWidth, roadsFor, setMode, DEFAULT_ROAD_WIDTH_M, ROAD_WIDTH_RANGE_M, type LL, type Model } from "./state/model";
+import { bboxAround, clipToBox, loadFallbackSite, tileBox, tileGrid, tileKey, tileOf, toGeoJSON, type BBox, type Building, type GreenArea, type Road, type SiteData, type TileId } from "./site/overpass";
 import { nearestRoad } from "./site/match";
 
 const CENTER: LL = { lon: 100.561, lat: 13.738 }; // central Bangkok, near Sukhumvit (Watthana, Zone ย.9)
@@ -51,15 +51,9 @@ let recomputeMs = 0;
 // Site context is loaded per tile on a fixed grid around CENTER. Only tiles near the view stay loaded.
 const TILE_GRID = tileGrid(CENTER);
 const TILE_CAP = 36; // most tiles kept at once, nearest the view first
-const LOAD_CONCURRENCY = 8; // shortcut: Overpass is rate limited; 429s would mean lowering this
-const liveTiles = new Map<string, SiteData>();
-const failedTiles = new Set<string>();
-// Loads in flight, each with its own cancel controller. A load whose tile leaves the view is cancelled.
-const inFlight = new Map<string, AbortController>();
-const loadQueue: TileId[] = [];
 let wantedTiles: TileId[] = [];
 let wantedKeys = new Set<string>();
-// Offline fallback: shown in tiles until live data arrives.
+// Offline fallback: shown in tiles around the initial center.
 let bakedSite: SiteData | null = null;
 const bakedTiles = new Map<string, SiteData>();
 // Per-tile scene cache. An entry is reused while its tile data and plot inputs are unchanged.
@@ -67,15 +61,12 @@ const tileScenes = new Map<string, { data: SiteData; inputs: string; scene: City
 let siteStatus = "Offline fallback ready";
 let dragIndex: number | null = null;
 let draggingPlot = false;
-let didMoveDuringDrag = false;
 let plotDragLastUtm: { x: number; y: number } | null = null;
 let suppressClick = false;
+let prefillSource: Record<number, string> = {};
 let mapReady = false;
 let guideDismissed = false;
 let guideManualOpen = false;
-let rulesOpen: boolean | null = null;
-let lastRulesRenderedOpen = true;
-const checklistOpen: Record<"A" | "B", boolean> = { A: false, B: false };
 
 const $ = (id: string) => document.getElementById(id)!;
 const fmt = (n: number, d = 0) => n.toLocaleString("en", { maximumFractionDigits: d, minimumFractionDigits: d });
@@ -223,7 +214,7 @@ function startTimeLoop() {
   function tick(now: number) {
     const dtSec = Math.min(0.25, Math.max(0, (now - lastTs) / 1000));
     lastTs = now;
-    if (simPlaying && !isScrubbingTime && dtSec > 0) {
+    if (simPlaying && dtSec > 0) {
       applySimTime(simMinutes + dtSec * BASE_SIM_MIN_PER_SEC * SPEED_STEPS[simSpeedIdx], false);
     }
     requestAnimationFrame(tick);
@@ -236,6 +227,7 @@ const map = new MaplibreMap({
   style: createBangkokMapStyle(IS_TEST),
   center: [CENTER.lon, CENTER.lat],
   zoom: IS_TEST ? 16.5 : AERIAL_VIEW.zoom,
+  minZoom: 8,
   pitch: IS_TEST ? 55 : AERIAL_VIEW.pitch,
   bearing: IS_TEST ? -20 : AERIAL_VIEW.bearing,
   maxPitch: 80,
@@ -282,8 +274,9 @@ function setCameraView(view: CameraViewId, duration = 1200, target: LL = plotCen
 
 // Smooth slow 360-degree circular orbit around the whole building (16 deg/s ≈ 22.5 s per circle).
 function playBuildingTour(target: LL = plotCenter()) {
-  if (activeCamView === "tour") {
+  if (activeCamView === "tour" && tourRaf !== null) {
     cancelTour();
+    updateCamBar("front");
     return;
   }
   cancelTour();
@@ -408,8 +401,17 @@ function plotInputKey(): string {
 function tilesKey(tiles: { key: string; data: SiteData }[]): string {
   return tiles.map(({ key, data }) => `${key}#${siteObjectId(data)}`).join(";");
 }
+function viewFocusCenter(): LL {
+  if (mapReady) {
+    const c = map.getCenter();
+    return { lon: c.lng, lat: c.lat };
+  }
+  return plotCenter();
+}
 function cityInputKey(): string {
-  return `${tilesKey(renderedTiles())}|${plotInputKey()}`;
+  const c = viewFocusCenter();
+  const zBucket = mapReady && map.getZoom() >= VECTOR_DETAIL_ZOOM ? `${Math.round(c.lon / 0.001)},${Math.round(c.lat / 0.001)}` : "far";
+  return `${tilesKey(renderedTiles())}|${plotInputKey()}|${zBucket}`;
 }
 const siteIds = new WeakMap<object, number>();
 let nextSiteId = 1;
@@ -418,6 +420,133 @@ function siteObjectId(d: SiteData | null): string {
   let id = siteIds.get(d);
   if (id === undefined) { id = nextSiteId++; siteIds.set(d, id); }
   return String(id);
+}
+
+const VECTOR_DETAIL_ZOOM = 13.0;
+const VECTOR_DETAIL_RADIUS_M = 1800;
+const VECTOR_BUILDING_CAP = 2200;
+const VECTOR_ROAD_CAP = 700;
+const VECTOR_GREEN_CAP = 200;
+let lastVectorCounts = { buildings: 0, roads: 0 };
+
+const ROAD_CLASS_MAP: Record<string, string> = {
+  motorway: "motorway",
+  trunk: "trunk",
+  primary: "primary",
+  secondary: "secondary",
+  tertiary: "tertiary",
+  minor: "residential",
+  service: "service",
+};
+
+// Extract decoded offline vector-tile buildings, roads, and parks near the camera so the full city
+// renders in the stylized-3D + city3D look with zero network API calls.
+function queryOpenFreeMapSite(center: LL, excludeBoxes: BBox[]): { site: SiteData; box: BBox } | null {
+  if (IS_TEST || !mapReady || map.getZoom() < VECTOR_DETAIL_ZOOM || !map.getSource("openfreemap")) return null;
+  const b = map.getBounds();
+  const maxBox = bboxAround([center], VECTOR_DETAIL_RADIUS_M);
+  const box: BBox = {
+    south: Math.max(b.getSouth(), maxBox.south),
+    north: Math.min(b.getNorth(), maxBox.north),
+    west: Math.max(b.getWest(), maxBox.west),
+    east: Math.min(b.getEast(), maxBox.east),
+  };
+  const inBox = (lon: number, lat: number, bb: BBox) => lat >= bb.south && lat <= bb.north && lon >= bb.west && lon <= bb.east;
+  const inExcluded = (lon: number, lat: number) => excludeBoxes.some((eb) => inBox(lon, lat, eb));
+  const distSq = (lon: number, lat: number) => (lon - center.lon) ** 2 + (lat - center.lat) ** 2;
+
+  const rawBuildings: { d2: number; b: Building }[] = [];
+  const seenBuildings = new Set<string>();
+  const pushBuilding = (ring: number[][], props: Record<string, unknown>) => {
+    if (ring.length < 3) return;
+    const [lon0, lat0] = ring[0];
+    if (!inBox(lon0, lat0, box) || inExcluded(lon0, lat0)) return;
+    const rawH = Number(props.render_height ?? 10);
+    if (!Number.isFinite(rawH)) return;
+    const key = `${lon0.toFixed(5)},${lat0.toFixed(5)}`;
+    if (seenBuildings.has(key)) return;
+    seenBuildings.add(key);
+    const minH = Number(props.render_min_height ?? 0);
+    rawBuildings.push({
+      d2: distSq(lon0, lat0),
+      b: {
+        kind: "building",
+        coords: ring.map(([lon, lat]) => ({ lon, lat })),
+        heightM: Math.min(RULES.HEIGHT_CAP_M, Math.max(3, rawH)),
+        minHeightM: Number.isFinite(minH) && minH > 0 ? minH : 0,
+        heightSource: "tag",
+        colour: typeof props.colour === "string" ? props.colour : null,
+      },
+    });
+  };
+  for (const f of map.querySourceFeatures("openfreemap", { sourceLayer: "building" })) {
+    const props = (f.properties ?? {}) as Record<string, unknown>;
+    if (props.hide_3d === true) continue;
+    if (f.geometry.type === "Polygon") pushBuilding(f.geometry.coordinates[0] as number[][], props);
+    else if (f.geometry.type === "MultiPolygon") {
+      for (const poly of f.geometry.coordinates as number[][][][]) pushBuilding(poly[0], props);
+    }
+  }
+  rawBuildings.sort((a, b2) => a.d2 - b2.d2);
+  const buildings = rawBuildings.slice(0, VECTOR_BUILDING_CAP).map((x) => x.b);
+
+  const rawRoads: { d2: number; r: Road }[] = [];
+  const seenRoads = new Set<string>();
+  const pushRoad = (line: number[][], props: Record<string, unknown>) => {
+    if (line.length < 2) return;
+    const highway = ROAD_CLASS_MAP[String(props.class ?? "")];
+    if (!highway) return;
+    const mid = line[Math.floor(line.length / 2)];
+    if (!inBox(mid[0], mid[1], box) || inExcluded(mid[0], mid[1])) return;
+    const key = `${line[0][0].toFixed(5)},${line[0][1].toFixed(5)}->${line[line.length - 1][0].toFixed(5)},${line[line.length - 1][1].toFixed(5)}`;
+    if (seenRoads.has(key)) return;
+    seenRoads.add(key);
+    rawRoads.push({
+      d2: distSq(mid[0], mid[1]),
+      r: {
+        kind: "road",
+        coords: line.map(([lon, lat]) => ({ lon, lat })),
+        name: null,
+        widthM: null,
+        widthSource: "unknown",
+        highway,
+      },
+    });
+  };
+  for (const f of map.querySourceFeatures("openfreemap", { sourceLayer: "transportation" })) {
+    const props = (f.properties ?? {}) as Record<string, unknown>;
+    if (f.geometry.type === "LineString") pushRoad(f.geometry.coordinates as number[][], props);
+    else if (f.geometry.type === "MultiLineString") {
+      for (const line of f.geometry.coordinates as number[][][]) pushRoad(line, props);
+    }
+  }
+  rawRoads.sort((a, b2) => a.d2 - b2.d2);
+  const roads = rawRoads.slice(0, VECTOR_ROAD_CAP).map((x) => x.r);
+
+  const greens: GreenArea[] = [];
+  const seenGreens = new Set<string>();
+  const pushGreen = (ring: number[][]) => {
+    if (greens.length >= VECTOR_GREEN_CAP || ring.length < 3) return;
+    const [lon0, lat0] = ring[0];
+    if (!inBox(lon0, lat0, box) || inExcluded(lon0, lat0)) return;
+    const key = `${lon0.toFixed(5)},${lat0.toFixed(5)}`;
+    if (seenGreens.has(key)) return;
+    seenGreens.add(key);
+    greens.push({ kind: "green", coords: ring.map(([lon, lat]) => ({ lon, lat })), name: null });
+  };
+  for (const layerName of ["park", "landcover"] as const) {
+    for (const f of map.querySourceFeatures("openfreemap", { sourceLayer: layerName })) {
+      const props = (f.properties ?? {}) as Record<string, unknown>;
+      if (layerName === "landcover" && !["grass", "wood", "park"].includes(String(props.class ?? ""))) continue;
+      if (f.geometry.type === "Polygon") pushGreen(f.geometry.coordinates[0] as number[][]);
+      else if (f.geometry.type === "MultiPolygon") {
+        for (const poly of f.geometry.coordinates as number[][][][]) pushGreen(poly[0]);
+      }
+      if (greens.length >= VECTOR_GREEN_CAP) break;
+    }
+  }
+
+  return buildings.length > 0 || roads.length > 0 ? { site: { buildings, roads, greens }, box } : null;
 }
 
 function renderCityContext() {
@@ -431,8 +560,10 @@ function renderCityContext() {
   const tiles = renderedTiles();
   const parts: CitySceneFCs[] = [];
   const onScreen = new Set<string>();
-  for (const { key: tileId, data } of tiles) {
+  const activeBoxes: BBox[] = [];
+  for (const { tile, key: tileId, data } of tiles) {
     onScreen.add(tileId);
+    if (data.buildings.length > 0 || data.roads.length > 0) activeBoxes.push(tileBox(TILE_GRID, tile));
     let hit = tileScenes.get(tileId);
     if (!hit || hit.data !== data || hit.inputs !== inputs) {
       hit = { data, inputs, scene: buildCityScene({ site: data, plotRing, center: CENTER, buildingType, disabledRules, preserveRealContext: true }) };
@@ -441,10 +572,33 @@ function renderCityContext() {
     parts.push(hit.scene);
   }
   for (const k of [...tileScenes.keys()]) if (!onScreen.has(k)) tileScenes.delete(k);
-  // No tile data yet: the procedural city stands in, as before the first site load.
+
+  const focus = viewFocusCenter();
+  const vec = queryOpenFreeMapSite(focus, activeBoxes);
+  if (vec) {
+    parts.push(buildCityScene({ site: vec.site, plotRing, center: focus, buildingType, disabledRules, preserveRealContext: true }));
+    activeBoxes.push(vec.box);
+  }
+
+  const emptyRealSite: SiteData = { buildings: [], roads: [] };
   const scene = parts.length
     ? mergeCityScenes(parts)
-    : buildCityScene({ site: null, plotRing, center: CENTER, buildingType, disabledRules, preserveRealContext: true });
+    : buildCityScene({ site: IS_TEST ? null : emptyRealSite, plotRing, center: CENTER, buildingType, disabledRules, preserveRealContext: !IS_TEST });
+
+  if (mapReady) {
+    const detailed = map.getZoom() >= VECTOR_DETAIL_ZOOM;
+    if (map.getLayer("bkk-buildings")) {
+      map.setLayoutProperty("bkk-buildings", "visibility", detailed ? "none" : "visible");
+    }
+    if (!detailed) setBasemapBuildingExclusion(map, activeBoxes);
+    const hasSrc = Boolean(map.getSource("openfreemap"));
+    lastVectorCounts = {
+      buildings: vec ? vec.site.buildings.length : hasSrc ? map.querySourceFeatures("openfreemap", { sourceLayer: "building" }).length : 0,
+      roads: vec ? vec.site.roads.length : hasSrc ? map.querySourceFeatures("openfreemap", { sourceLayer: "transportation" }).length : 0,
+    };
+    updateSiteStatus();
+  }
+
   trafficAgents = scene.traffic;
   setData("site-grass", scene.grass);
   setData("site-roads", scene.roads);
@@ -455,8 +609,7 @@ function renderCityContext() {
   setData("site-vehicles", scene.vehicles);
   // Re-extruding ~1,600 buildings is the costliest step. Its only plot dependence is the focus point
   // (for edge lines), so rebuild it only when the building set or a 50 m focus cell changes.
-  const focus = plotCenter();
-  const buildingsKey = [tilesKey(tiles), buildingType, scene.buildings.features.length, Math.round(focus.lon / 0.0005), Math.round(focus.lat / 0.0005)].join("|");
+  const buildingsKey = [tilesKey(tiles), buildingType, [...disabledRules].sort().join(","), scene.buildings.features.length, Math.round(focus.lon / 0.0005), Math.round(focus.lat / 0.0005)].join("|");
   if (buildingsKey !== cityBuildingsKey) {
     cityBuildingsKey = buildingsKey;
     stylized3D.setCityBuildings(scene.buildings, focus);
@@ -464,16 +617,11 @@ function renderCityContext() {
   stylized3D.setCityExtras({ elevatedRails: scene.elevatedRails });
 }
 
-function isVisualGuideShown(): boolean {
-  return guideManualOpen || (!IS_TEST && !guideDismissed && !model.valid);
-}
-
 function syncVisualGuide() {
   const el = document.getElementById("visual-guide");
-  const shouldShow = isVisualGuideShown();
-  if (el) el.classList.toggle("hidden", !shouldShow);
-  const toggleBtn = document.getElementById("vg-toggle");
-  if (toggleBtn) toggleBtn.classList.toggle("on", shouldShow);
+  if (!el) return;
+  const shouldShow = guideManualOpen || (!IS_TEST && !guideDismissed && !model.valid);
+  el.classList.toggle("hidden", !shouldShow);
 }
 
 function centerHandleFC(ring: LL[] | undefined): FeatureCollection<Point> {
@@ -529,7 +677,8 @@ function viewTileIds(): TileId[] {
   }
   const lo = tileOf(TILE_GRID, { lon: box.west, lat: box.south });
   const hi = tileOf(TILE_GRID, { lon: box.east, lat: box.north });
-  const mid = tileOf(TILE_GRID, { lon: (box.west + box.east) / 2, lat: (box.south + box.north) / 2 });
+  const centerLL = mapReady ? map.getCenter() : null;
+  const mid = tileOf(TILE_GRID, centerLL ? { lon: centerLL.lng, lat: centerLL.lat } : { lon: (box.west + box.east) / 2, lat: (box.south + box.north) / 2 });
   // Radial order from the screen midpoint, so the load queue fills the middle of the screen first.
   // The plot's own tiles are always kept, but sorted by the same distance, not put at the front.
   const plotKeys = new Set<string>();
@@ -559,13 +708,13 @@ function bakedFor(t: TileId): SiteData | null {
   return d;
 }
 
-// Tiles on screen that have data (live, or the offline fallback until live data arrives), nearest first.
-function renderedTiles(): { key: string; data: SiteData }[] {
-  const out: { key: string; data: SiteData }[] = [];
+// Tiles on screen that have offline fallback data, nearest first.
+function renderedTiles(): { tile: TileId; key: string; data: SiteData }[] {
+  const out: { tile: TileId; key: string; data: SiteData }[] = [];
   for (const t of wantedTiles) {
     const k = tileKey(t);
-    const data = liveTiles.get(k) ?? bakedFor(t);
-    if (data) out.push({ key: k, data });
+    const data = bakedFor(t);
+    if (data) out.push({ tile: t, key: k, data });
   }
   return out;
 }
@@ -587,59 +736,24 @@ function renderedSite(): SiteData | null {
 }
 
 function updateSiteStatus() {
-  let buildings = 0, roads = 0, loaded = 0;
-  for (const k of wantedKeys) {
-    const d = liveTiles.get(k);
-    if (!d) continue;
-    loaded++;
-    buildings += d.buildings.length;
-    roads += d.roads.length;
+  let buildings = 0, roads = 0;
+  for (const { data } of renderedTiles()) {
+    buildings += data.buildings.length;
+    roads += data.roads.length;
   }
-  const pending = loadQueue.length + inFlight.size;
-  siteStatus = `${buildings} buildings, ${roads} roads in ${loaded}/${wantedKeys.size} tiles${pending ? ` (loading ${pending})` : ""}${failedTiles.size ? `, ${failedTiles.size} failed` : ""}.`;
+  buildings += lastVectorCounts.buildings;
+  roads += lastVectorCounts.roads;
+  siteStatus = buildings > 0 || roads > 0
+    ? `${buildings} buildings, ${roads} roads in ${wantedTiles.length} offline tiles.`
+    : "Loading offline Bangkok tiles…";
 }
 
-function pumpLoads() {
-  while (inFlight.size < LOAD_CONCURRENCY && loadQueue.length) {
-    const t = loadQueue.shift()!;
-    const k = tileKey(t);
-    if (!wantedKeys.has(k) || liveTiles.has(k) || inFlight.has(k)) continue;
-    const ctl = new AbortController();
-    inFlight.set(k, ctl);
-    loadSite(tileBox(TILE_GRID, t), { fetch: globalThis.fetch, storage: typeof localStorage !== "undefined" ? localStorage : null, signal: ctl.signal })
-      .then((res) => {
-        // Clip here: a tile keeps the elements whose centre lies in it, so neighbours never duplicate one.
-        if (!ctl.signal.aborted && wantedKeys.has(k)) liveTiles.set(k, clipToBox(res.data, tileBox(TILE_GRID, t)));
-      })
-      .catch(() => {
-        if (!ctl.signal.aborted) failedTiles.add(k);
-      })
-      .finally(() => {
-        inFlight.delete(k);
-        pumpLoads();
-        updateSiteStatus();
-        renderCityContext();
-        renderPanel();
-      });
-  }
-}
-
-// Recompute the wanted tiles for the current view. Cancel loads for tiles that left it, then queue only the missing
-// tiles, nearest first. Loads for tiles still on screen keep running.
+// Recompute the wanted tiles for the current view using local offline Bangkok data (zero network API calls).
 function ensureTiles() {
   wantedTiles = viewTileIds();
   wantedKeys = new Set(wantedTiles.map(tileKey));
-  for (const k of [...liveTiles.keys()]) if (!wantedKeys.has(k)) liveTiles.delete(k);
   for (const k of [...bakedTiles.keys()]) if (!wantedKeys.has(k)) bakedTiles.delete(k);
-  for (const [k, ctl] of inFlight) if (!wantedKeys.has(k)) ctl.abort();
-  loadQueue.length = 0;
-  for (const t of wantedTiles) {
-    const k = tileKey(t);
-    if (liveTiles.has(k) || inFlight.has(k) || failedTiles.has(k)) continue;
-    loadQueue.push(t);
-  }
   updateSiteStatus();
-  pumpLoads();
   renderCityContext();
   renderPanel();
 }
@@ -695,7 +809,7 @@ const designHtml = (d: Design) => `
       <span class="verdict">${d.pass ? "PASS" : "FAIL"}</span>
     </div>
     <div class="design-metrics">${d.floors.length}F · ${fmt(d.heightM, 1)}m · ${fmt(d.gfaM2)} m² · FAR ${d.farUsed.toFixed(2)}</div>
-    <details data-details="design-${d.id}" ${checklistOpen[d.id] ? "open" : ""}>
+    <details>
       <summary><span>Checklist (${d.checklist.filter((c) => c.pass === true).length}/${d.checklist.filter((c) => c.pass !== null).length})</span><span>▾</span></summary>
       <ul class="checks">${d.checklist
         .map((c) => `<li class="${c.pass === null ? "skip" : c.pass ? "ok" : "bad"}"><strong>${c.rule}</strong> · ${c.pass === null ? "rule off" : c.pass ? "pass" : "FAIL"} (${c.actual})</li>`)
@@ -725,14 +839,6 @@ function ruleRow(r: RuleId): string {
 
 function renderPanel() {
   const panel = $("panel");
-  // Snapshot live <details> open states synchronously before innerHTML replaces them (avoids async toggle race).
-  const prevRules = panel.querySelector<HTMLDetailsElement>('details[data-details="rules"]');
-  if (prevRules && prevRules.open !== lastRulesRenderedOpen) rulesOpen = prevRules.open;
-  const prevA = panel.querySelector<HTMLDetailsElement>('details[data-details="design-A"]');
-  if (prevA) checklistOpen.A = prevA.open;
-  const prevB = panel.querySelector<HTMLDetailsElement>('details[data-details="design-B"]');
-  if (prevB) checklistOpen.B = prevB.open;
-
   const activeEl = document.activeElement as HTMLInputElement | null;
   const activeEdge = activeEl?.dataset?.edge;
   const activeSelStart = activeEl && activeEdge !== undefined ? activeEl.selectionStart : null;
@@ -818,7 +924,7 @@ function renderPanel() {
         <option value="office"${buildingType === "office" ? " selected" : ""}>Office</option>
       </select>
       <div class="setback-pill">Ground side setback (${buildingType}) = ${fmt(sideSetbackAt(0, buildingType, RULES), 1)} m</div>
-      <details data-details="rules" ${(lastRulesRenderedOpen = rulesOpen ?? !v) ? "open" : ""}>
+      <details ${v ? "" : "open"}>
         <summary><span>Toggle rules (${RULE_IDS.length - disabledRules.size}/${RULE_IDS.length})</span><span>▾</span></summary>
         ${RULE_IDS.map((r) => ruleRow(r)).join("")}
       </details>
@@ -891,6 +997,7 @@ function renderPanel() {
     map.dragPan.enable();
     showDesign = "A";
     model = initModel();
+    prefillSource = {};
     render();
   };
   panel.querySelectorAll<HTMLInputElement>("input[data-edge]").forEach((input) => {
@@ -898,14 +1005,18 @@ function renderPanel() {
       const idx = Number(input.dataset.edge);
       const w = Number(input.value);
       if (!Number.isFinite(w) || w < ROAD_WIDTH_RANGE_M.min || w > ROAD_WIDTH_RANGE_M.max) return;
-      model = setRoadWidth(model, idx, w);
+      const next = setRoadWidth(model, idx, w);
+      prefillSource[idx] = "entered by you";
+      model = next;
       render();
     };
     input.oninput = applyWidth;
     input.onchange = () => {
       const idx = Number(input.dataset.edge);
       const w = Number(input.value);
-      model = setRoadWidth(model, idx, w);
+      const next = setRoadWidth(model, idx, w);
+      prefillSource[idx] = "entered by you";
+      model = next;
       render();
     };
   });
@@ -950,8 +1061,9 @@ function loadExample() {
   model = initModel();
   for (const p of ringToLL(corners)) model = addVertex(model, p);
   model = toggleRoad(model, 0);
-  prefillFromOsm(0);
+  prefillSource = {};
   render();
+  prefillFromOsm(0);
   playAerialFlyIn(CENTER);
 }
 
@@ -965,6 +1077,9 @@ function prefillFromOsm(edge: number) {
   const hit = nearestRoad(site.roads, midpoint(a, b));
   if (hit && hit.widthM != null && hit.widthM >= ROAD_WIDTH_RANGE_M.min && hit.widthM <= ROAD_WIDTH_RANGE_M.max) {
     model = setRoadWidth(model, edge, hit.widthM);
+    prefillSource[edge] = hit.widthSource === "tag" ? `from OSM${hit.name ? ` (${hit.name})` : ""}` : "from OSM lanes × 3.5 m";
+  } else if (hit) {
+    prefillSource[edge] = `OSM road matched, width unknown (default ${DEFAULT_ROAD_WIDTH_M} m, assumed)`;
   }
 }
 
@@ -1187,6 +1302,17 @@ map.on("load", () => {
   // Load real Bangkok site context immediately on startup so the city never swaps/morphs when the user starts drawing.
   ensureTiles();
   map.on("moveend", ensureTiles);
+  map.on("zoomend", () => {
+    if (!mapReady || !map.getLayer("bkk-buildings")) return;
+    map.setLayoutProperty("bkk-buildings", "visibility", map.getZoom() >= VECTOR_DETAIL_ZOOM ? "none" : "visible");
+  });
+  map.on("sourcedata", (e) => {
+    if (e.sourceId === "openfreemap" && e.isSourceLoaded) {
+      cityKey = "";
+      renderCityContext();
+      renderPanel();
+    }
+  });
   render();
   startTrafficLoop();
   startTimeLoop();
@@ -1224,13 +1350,8 @@ map.on("load", () => {
   const vgToggle = document.getElementById("vg-toggle");
   if (vgToggle) {
     vgToggle.onclick = () => {
-      if (isVisualGuideShown()) {
-        guideManualOpen = false;
-        guideDismissed = true;
-      } else {
-        guideManualOpen = true;
-        guideDismissed = false;
-      }
+      guideManualOpen = !guideManualOpen;
+      if (guideManualOpen) guideDismissed = false;
       syncVisualGuide();
     };
   }
@@ -1243,13 +1364,7 @@ map.on("load", () => {
       else if (v && v in CAMERA_VIEWS) setCameraView(v as CameraViewId);
     };
   });
-  const onUserCameraMove = (e: { originalEvent?: Event }) => {
-    if (!e.originalEvent) return;
-    cancelTour();
-    if (activeCamView !== null) updateCamBar(null);
-  };
-  map.on("dragstart", onUserCameraMove);
-  map.on("rotatestart", onUserCameraMove);
+  map.on("dragstart", () => cancelTour());
   map.on("wheel", () => cancelTour());
   // Test hook for the A8 browser test: read-only access to the map and the model.
   (window as unknown as { __test: unknown }).__test = {
@@ -1276,6 +1391,7 @@ map.on("click", (e) => {
     const wasOn = model.roads[idx] !== undefined;
     model = toggleRoad(model, idx);
     if (!wasOn && model.roads[idx] !== undefined) {
+      prefillSource[idx] = "default (assumed)";
       prefillFromOsm(idx);
     }
     render();
@@ -1295,7 +1411,6 @@ map.on("mousedown", "plot-points", (e: MapMouseEvent & { features?: { properties
   e.preventDefault();
   dragIndex = Number(e.features?.[0]?.properties?.i);
   draggingPlot = false;
-  didMoveDuringDrag = false;
   map.dragPan.disable();
   map.getCanvas().style.cursor = "grabbing";
 });
@@ -1310,7 +1425,6 @@ const startPlotDrag = (e: MapMouseEvent) => {
   }
   e.preventDefault();
   draggingPlot = true;
-  didMoveDuringDrag = false;
   plotDragLastUtm = lonLatToUtm47N({ lon: e.lngLat.lng, lat: e.lngLat.lat });
   map.dragPan.disable();
   map.getCanvas().style.cursor = "grabbing";
@@ -1320,8 +1434,9 @@ map.on("mousedown", "plot-fill", startPlotDrag);
 
 map.on("mousemove", (e) => {
   if (dragIndex !== null) {
-    didMoveDuringDrag = true;
+    const prev = model.valid?.ring.length ?? 0;
     model = moveVertex(model, dragIndex, { lon: e.lngLat.lng, lat: e.lngLat.lat });
+    if ((model.valid?.ring.length ?? 0) !== prev) prefillSource = {};
     render();
     return;
   }
@@ -1330,7 +1445,6 @@ map.on("mousemove", (e) => {
     const dx = cur.x - plotDragLastUtm.x;
     const dy = cur.y - plotDragLastUtm.y;
     if (Math.abs(dx) > 0.05 || Math.abs(dy) > 0.05) {
-      didMoveDuringDrag = true;
       plotDragLastUtm = cur;
       model = translatePlot(model, dx, dy);
       render();
@@ -1339,15 +1453,10 @@ map.on("mousemove", (e) => {
 });
 const endPlotOrVertexDrag = () => {
   if (dragIndex === null && !draggingPlot) return;
-  const shouldSuppress = dragIndex !== null || didMoveDuringDrag;
   dragIndex = null;
   draggingPlot = false;
-  didMoveDuringDrag = false;
   plotDragLastUtm = null;
-  if (shouldSuppress) {
-    suppressClick = true;
-    window.setTimeout(() => { suppressClick = false; }, 0);
-  }
+  suppressClick = true;
   map.dragPan.enable();
   map.getCanvas().style.cursor = "";
   renderCityContext();
@@ -1355,12 +1464,12 @@ const endPlotOrVertexDrag = () => {
 map.on("mouseup", endPlotOrVertexDrag);
 window.addEventListener("mouseup", endPlotOrVertexDrag);
 
-// Hydrate instantly with the baked Bangkok OSM fallback; live Overpass replaces it when it returns.
+// Hydrate instantly with the baked Bangkok OSM fallback alongside offline vector tiles.
 loadFallbackSite().then((baked) => {
   if (!baked) return;
   bakedSite = baked;
   bakedTiles.clear();
-  if (!liveTiles.size) siteStatus = `${baked.buildings.length} real buildings (baked Bangkok OSM).`;
+  siteStatus = `${baked.buildings.length} real buildings (offline Bangkok OSM).`;
   renderCityContext();
   renderPanel();
 });
