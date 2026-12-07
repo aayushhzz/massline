@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import fallbackText from "../../public/site-fallback.geojson?raw";
-import { loadSite, bboxAround, type BBox } from "./overpass";
+import { loadSite, loadFallbackSite, bboxAround, type BBox } from "./overpass";
 
 // The pre-baked site context (public/site-fallback.geojson) must load when the live Overpass fetch fails.
 // The bbox is the one the app uses for the example plot (36 × 28 m at the map centre, 250 m margin).
@@ -35,5 +35,15 @@ describe("pre-baked site fallback", () => {
     const buildings = gj.features.filter((f) => f.properties.kind === "building");
     expect(buildings.length).toBeGreaterThan(0);
     for (const b of buildings) expect(["tag", "levels", "assumed"]).toContain(b.properties.heightSource);
+  });
+
+  it("loads fallback GeoJSON when static server returns application/octet-stream, and rejects text/html", async () => {
+    const octetFetch = (async () => new Response(fallbackText, { status: 200, headers: { "content-type": "application/octet-stream" } })) as typeof fetch;
+    const loaded = await loadFallbackSite({ fetch: octetFetch });
+    expect(loaded?.buildings.length).toBeGreaterThan(0);
+
+    const htmlFetch = (async () => new Response("<!doctype html><html></html>", { status: 200, headers: { "content-type": "text/html" } })) as typeof fetch;
+    const rejected = await loadFallbackSite({ fetch: htmlFetch });
+    expect(rejected).toBeNull();
   });
 });

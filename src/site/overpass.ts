@@ -307,17 +307,18 @@ const memory = new Map<string, SiteData>();
 // Parsed offline fallback, shared by every tile. Only the real global fetch is memoised; injected test fetches are not.
 const fallbackParsed = new Map<string, Promise<SiteData>>();
 
-// Rejects when the file is missing, not JSON (the dev server answers 200 with index.html), or fails to parse.
+// Rejects when the file is missing, HTML (the dev server answers 200 with index.html), or not valid GeoJSON.
 function loadFallbackData(f: typeof fetch, url: string): Promise<SiteData> {
   const memoise = f === globalThis.fetch;
   const hit = memoise ? fallbackParsed.get(url) : undefined;
   if (hit) return hit;
   const p = (async () => {
     const res = await callFetch(f, url);
-    const ct = res.headers.get("content-type") ?? "";
-    const isJson = ct.includes("json") || ct.includes("geo+json");
-    if (!res.ok || !isJson) throw new Error(`fallback ${url} unavailable`);
-    return fromGeoJSON(await res.json());
+    const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+    if (!res.ok || ct.includes("html")) throw new Error(`fallback ${url} unavailable`);
+    const gj = (await res.json()) as { features?: unknown };
+    if (!gj || !Array.isArray(gj.features)) throw new Error(`fallback ${url} invalid GeoJSON`);
+    return fromGeoJSON(gj);
   })();
   if (memoise) {
     fallbackParsed.set(url, p);
