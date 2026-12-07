@@ -387,6 +387,7 @@ function envelopeFC(e: EnvelopeResult): FeatureCollection {
 // following the same active Bangkok Zone ย.9 rules as the subject building.
 // Inputs that determine the surrounding city. Rebuilding is skipped while these are unchanged.
 let cityKey = "";
+let cityBuildingsKey = "";
 function cityInputKey(): string {
   const ring = model.valid?.ring;
   const plot = ring ? ring.map((p) => `${p.lon.toFixed(6)},${p.lat.toFixed(6)}`).join(";") : "none";
@@ -416,7 +417,14 @@ function renderCityContext() {
   setData("site-trees", scene.trees);
   setData("site-props", scene.props);
   setData("site-vehicles", scene.vehicles);
-  stylized3D.setCityBuildings(scene.buildings, plotCenter());
+  // Re-extruding ~1,600 buildings is the costliest step. Its only plot dependence is the focus point
+  // (for edge lines), so rebuild it only when the building set or a 50 m focus cell changes.
+  const focus = plotCenter();
+  const buildingsKey = [siteObjectId(site), buildingType, scene.buildings.features.length, Math.round(focus.lon / 0.0005), Math.round(focus.lat / 0.0005)].join("|");
+  if (buildingsKey !== cityBuildingsKey) {
+    cityBuildingsKey = buildingsKey;
+    stylized3D.setCityBuildings(scene.buildings, focus);
+  }
   lastCityExtras = { waters: scene.waters, elevatedRails: scene.elevatedRails };
   stylized3D.setCityExtras({ waters: show3DWater ? scene.waters : undefined, elevatedRails: scene.elevatedRails });
 }
