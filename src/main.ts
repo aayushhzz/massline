@@ -214,7 +214,7 @@ const map = new MaplibreMap({
   bearing: IS_TEST ? -20 : AERIAL_VIEW.bearing,
   maxPitch: 80,
 });
-const stylized3D = createStylized3DLayer("stylized-3d", CENTER, { transparentGround: false });
+const stylized3D = createStylized3DLayer("stylized-3d", CENTER, { transparentGround: !IS_TEST });
 
 function plotCenter(): LL {
   const ring = model.valid?.ring;

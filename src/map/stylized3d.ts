@@ -755,6 +755,9 @@ export function createStylized3DLayer(
   if (opts.transparentGround) {
     shadowLight.castShadow = true;
     shadowLight.shadow.mapSize.set(2048, 2048);
+    // Bias values remove shadow acne on the viaduct and tower edges; tuned by eye in the browser.
+    shadowLight.shadow.bias = -0.0005;
+    shadowLight.shadow.normalBias = 0.4;
     Object.assign(shadowLight.shadow.camera, { left: -700, right: 700, top: 700, bottom: -700, near: 1, far: 2000 });
     shadowLight.shadow.camera.updateProjectionMatrix();
     scene.add(shadowLight, shadowLight.target);
@@ -923,8 +926,13 @@ export function createStylized3DLayer(
         shadowLight.target.updateMatrixWorld();
       }
 
+      // The shadow pass rebinds the framebuffer and viewport; restore MapLibre's own state afterwards.
+      const fb = _gl.getParameter(_gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
+      const vp = _gl.getParameter(_gl.VIEWPORT) as Int32Array;
       renderer.resetState();
       renderer.render(scene, camera);
+      _gl.bindFramebuffer(_gl.FRAMEBUFFER, fb);
+      _gl.viewport(vp[0], vp[1], vp[2], vp[3]);
     },
     onRemove() {
       renderer?.dispose();
