@@ -81,12 +81,12 @@ const BASE_BUILDING_FILTER: FilterSpecification = [
 ];
 
 export function createBangkokMapStyle(offlineOnly = false): StyleSpecification {
-  const p = BANGKOK_BASEMAP_PALETTES.day;
+  const p = BANGKOK_BASEMAP_PALETTES.night;
   if (offlineOnly) {
     return {
       version: 8,
       sources: {},
-      layers: [{ id: "bg", type: "background", paint: { "background-color": TIME_PRESETS.day.bgColor } }],
+      layers: [{ id: "bg", type: "background", paint: { "background-color": TIME_PRESETS.night.bgColor } }],
     };
   }
 
