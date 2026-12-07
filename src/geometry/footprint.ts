@@ -77,11 +77,8 @@ export function setbackFootprint(plot: Pt[], setbacks: number[]): FootprintPolyg
     if (r > 0) clips.push([disc(v, r)]);
   });
   if (clips.length === 0) return [{ outer: ring, holes: [] }];
-  // Union the cutters first: strips and corner discs overlap and share edges, which can make
-  // polygon-clipping's sweep line fail ("Unable to find segment") on a single multi-cutter difference.
   const snapped = clips.map((p) => p.map(snapRing));
-  const cutter = polygonClipping.union(snapped[0], ...snapped.slice(1));
-  const result = polygonClipping.difference(subject, cutter);
+  const result = polygonClipping.difference(subject, ...snapped);
   return result.map((poly) => {
     const [outer, ...holes] = poly;
     const toPts = (r: Ring): Pt[] => openRing(r.map(([x, y]) => ({ x, y })));
