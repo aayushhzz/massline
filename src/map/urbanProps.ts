@@ -1,10 +1,7 @@
-// Photorealistic urban environment meshes for Three.js + MapLibre:
-// Textured asphalt roads with raised sidewalks, lane markings & crosswalks,
-// organic multi-lobe instanced 3D trees, metallic PBR moving & parked vehicles with lights,
-// curved-arm streetlights, traffic signals, and shadow-receiving urban ground & parks.
+// Photorealistic urban infrastructure meshes for Three.js + MapLibre (Bangkok BTS Skytrain viaduct).
 import * as THREE from "three";
-import type { FeatureCollection, LineString, Polygon } from "geojson";
-import { lonLatToLocalEN, ringToLocalEN, type LocalOrigin } from "./stylized3d";
+import type { FeatureCollection, LineString } from "geojson";
+import { lonLatToLocalEN, type LocalOrigin } from "./stylized3d";
 
 interface SimpleBuilder {
   pos: number[];
@@ -93,47 +90,6 @@ function toBufferGeom(b: SimpleBuilder): THREE.BufferGeometry | null {
   g.setAttribute("normal", new THREE.Float32BufferAttribute(b.norm, 3));
   g.setAttribute("uv", new THREE.Float32BufferAttribute(b.uv, 2));
   return g;
-}
-
-/**
- * Builds shadow-receiving landscaped park & grass polygons in Three.js.
- */
-export function buildParks3D(
-  grassFC: FeatureCollection<Polygon>,
-  origin: LocalOrigin,
-): { turf: THREE.BufferGeometry | null; curbs: THREE.BufferGeometry | null } {
-  const turfB = makeSimpleBuilder();
-  const curbB = makeSimpleBuilder();
-
-  for (const f of grassFC.features) {
-    if (!f.geometry || f.geometry.type !== "Polygon") continue;
-    const name = String(f.properties?.name ?? "");
-    const top = Number(f.properties?.top ?? 0.25);
-    const ring = ringToLocalEN(f.geometry.coordinates[0], origin);
-    if (ring.length < 3) continue;
-
-    const target = name === "park-curb" ? curbB : turfB;
-    const contour = ring.map((p) => new THREE.Vector2(p.x, p.y));
-    const faces = THREE.ShapeUtils.triangulateShape(contour, []);
-    const y = name === "park-curb" ? 0.15 : Math.min(0.24, top);
-    for (const [ia, ib, ic] of faces) {
-      const a = contour[ia], b = contour[ib], c = contour[ic];
-      // Check orientation for +Y normal (Z = -y)
-      const e1x = c.x - a.x, e1z = -c.y - -a.y;
-      const e2x = b.x - a.x, e2z = -b.y - -a.y;
-      const cy = e1z * e2x - e1x * e2z;
-      if (cy >= 0) {
-        target.pos.push(a.x, y, -a.y, c.x, y, -c.y, b.x, y, -b.y);
-        target.uv.push(a.x / 10, a.y / 10, c.x / 10, c.y / 10, b.x / 10, b.y / 10);
-      } else {
-        target.pos.push(a.x, y, -a.y, b.x, y, -b.y, c.x, y, -c.y);
-        target.uv.push(a.x / 10, a.y / 10, b.x / 10, b.y / 10, c.x / 10, c.y / 10);
-      }
-      target.norm.push(0, 1, 0, 0, 1, 0, 0, 1, 0);
-    }
-  }
-
-  return { turf: toBufferGeom(turfB), curbs: toBufferGeom(curbB) };
 }
 
 export interface BTSViaduct3D {

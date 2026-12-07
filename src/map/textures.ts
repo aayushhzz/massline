@@ -2,30 +2,12 @@
 // Tuned for photographic contrast, realistic weathering, varied night-window luminance, and zero checkerboard artifacts.
 import * as THREE from "three";
 
-export type FacadeKind = "glass" | "concrete" | "masonry" | "storefront" | "designA" | "designB";
-
 export interface PBRTextureSet {
   map: THREE.CanvasTexture;
   roughnessMap: THREE.CanvasTexture;
   metalnessMap?: THREE.CanvasTexture;
   bumpMap: THREE.CanvasTexture;
   emissiveMap?: THREE.CanvasTexture;
-  dispose(): void;
-}
-
-export interface CityTextures {
-  glass: PBRTextureSet;
-  concrete: PBRTextureSet;
-  masonry: PBRTextureSet;
-  storefront: PBRTextureSet;
-  designA: PBRTextureSet;
-  designB: PBRTextureSet;
-  roof: PBRTextureSet;
-  asphalt: PBRTextureSet;
-  paving: PBRTextureSet;
-  ground: PBRTextureSet;
-  turf: PBRTextureSet;
-  foliageAlpha: THREE.CanvasTexture;
   dispose(): void;
 }
 
@@ -618,62 +600,7 @@ function createRoofSet(seed = 81): PBRTextureSet {
   };
 }
 
-// ---------- 6. Weathered Asphalt Road Surface ----------
-function createAsphaltSet(seed = 101): PBRTextureSet {
-  const W = 512, H = 512;
-  const [ac, ax] = makeCanvas(W, H)!;
-  const [rc, rx] = makeCanvas(W, H)!;
-  const [bc, bx] = makeCanvas(W, H)!;
-
-  ax.fillStyle = "#34373c";
-  ax.fillRect(0, 0, W, H);
-  rx.fillStyle = "#d2d2d2";
-  rx.fillRect(0, 0, W, H);
-  bx.fillStyle = "#808080";
-  bx.fillRect(0, 0, W, H);
-
-  // Subtle darker oil-stained lane centers & polished tire tracks
-  const tracks = [0.22, 0.34, 0.66, 0.78];
-  for (const t of tracks) {
-    const tx = t * W;
-    const tg = ax.createLinearGradient(tx - 26, 0, tx + 26, 0);
-    tg.addColorStop(0, "rgba(18,20,24,0)");
-    tg.addColorStop(0.5, "rgba(18,20,24,0.26)");
-    tg.addColorStop(1, "rgba(18,20,24,0)");
-    ax.fillStyle = tg;
-    ax.fillRect(tx - 26, 0, 52, H);
-
-    const rg = rx.createLinearGradient(tx - 26, 0, tx + 26, 0);
-    rg.addColorStop(0, "rgba(155,155,155,0)");
-    rg.addColorStop(0.5, "rgba(105,105,105,0.52)");
-    rg.addColorStop(1, "rgba(155,155,155,0)");
-    rx.fillStyle = rg;
-    rx.fillRect(tx - 26, 0, 52, H);
-  }
-
-  for (let i = 0; i < 18; i++) {
-    const px = hash(i, 2.1, seed) * W;
-    const py = hash(i, 6.3, seed) * H;
-    const pw = 24 + hash(i, 4.4, seed) * 65;
-    const ph = 18 + hash(i, 8.8, seed) * 55;
-    ax.fillStyle = i % 2 === 0 ? "rgba(24,26,30,0.18)" : "rgba(86,90,94,0.10)";
-    ax.fillRect(px, py, pw, ph);
-  }
-
-  addFineNoise(ax, W, H, 16, seed + 3);
-  addFineNoise(rx, W, H, 22, seed + 5);
-  addFineNoise(bx, W, H, 36, seed + 7);
-
-  const map = toTexture(ac, true);
-  const roughnessMap = toTexture(rc, false);
-  const bumpMap = toTexture(bc, false);
-  return {
-    map, roughnessMap, bumpMap,
-    dispose() { map.dispose(); roughnessMap.dispose(); bumpMap.dispose(); },
-  };
-}
-
-// ---------- 7. Concrete Sidewalk & Paving ----------
+// ---------- 6. Concrete Sidewalk & Paving ----------
 function createPavingSet(seed = 121): PBRTextureSet {
   const W = 256, H = 256;
   const [ac, ax] = makeCanvas(W, H)!;
@@ -713,142 +640,6 @@ function createPavingSet(seed = 121): PBRTextureSet {
   };
 }
 
-// ---------- 8. Subtle Weathered Urban Ground (soft low-contrast concrete & urban earth, zero grid pattern) ----------
-function createUrbanGroundSet(seed = 141): PBRTextureSet {
-  const W = 512, H = 512;
-  const [ac, ax] = makeCanvas(W, H)!;
-  const [rc, rx] = makeCanvas(W, H)!;
-  const [bc, bx] = makeCanvas(W, H)!;
-
-  ax.fillStyle = "#7f7e78";
-  ax.fillRect(0, 0, W, H);
-  rx.fillStyle = "#ececec";
-  rx.fillRect(0, 0, W, H);
-  bx.fillStyle = "#808080";
-  bx.fillRect(0, 0, W, H);
-
-  // Soft overlapping organic weathered concrete / tarmac / subtle urban soil patches (tile-wrapped cleanly)
-  for (let i = 0; i < 90; i++) {
-    const px = hash(i, 1.7, seed) * W;
-    const py = hash(i, 4.9, seed) * H;
-    const pr = 26 + hash(i, 7.1, seed) * 78;
-    const tone = hash(i, 12.1, seed);
-    let rgba = "rgba(116, 115, 110, 0.24)";
-    if (tone < 0.35) rgba = "rgba(100, 100, 96, 0.22)";
-    else if (tone < 0.7) rgba = "rgba(138, 135, 128, 0.22)";
-    else rgba = "rgba(104, 110, 96, 0.16)";
-
-    for (const ox of [-W, 0, W]) {
-      for (const oy of [-H, 0, H]) {
-        const cx = px + ox, cy = py + oy;
-        if (cx + pr < 0 || cx - pr > W || cy + pr < 0 || cy - pr > H) continue;
-        const g = ax.createRadialGradient(cx, cy, 4, cx, cy, pr);
-        g.addColorStop(0, rgba);
-        g.addColorStop(1, "rgba(128,128,124,0)");
-        ax.fillStyle = g;
-        ax.fillRect(cx - pr, cy - pr, pr * 2, pr * 2);
-      }
-    }
-  }
-  addFineNoise(ax, W, H, 10, seed + 5);
-  addFineNoise(bx, W, H, 18, seed + 7);
-
-  const map = toTexture(ac, true);
-  const roughnessMap = toTexture(rc, false);
-  const bumpMap = toTexture(bc, false);
-  return {
-    map, roughnessMap, bumpMap,
-    dispose() { map.dispose(); roughnessMap.dispose(); bumpMap.dispose(); },
-  };
-}
-
-// ---------- 9. Natural Mottled Tropical Park Turf ----------
-function createTurfSet(seed = 161): PBRTextureSet {
-  const W = 256, H = 256;
-  const [ac, ax] = makeCanvas(W, H)!;
-  const [rc, rx] = makeCanvas(W, H)!;
-  const [bc, bx] = makeCanvas(W, H)!;
-
-  ax.fillStyle = "#566b3c";
-  ax.fillRect(0, 0, W, H);
-  rx.fillStyle = "#f0f0f0";
-  rx.fillRect(0, 0, W, H);
-  bx.fillStyle = "#808080";
-  bx.fillRect(0, 0, W, H);
-
-  // Mottled grass, dry patches, shaded moss, and subtle soil variation
-  for (let i = 0; i < 65; i++) {
-    const px = hash(i, 1.3, seed) * W;
-    const py = hash(i, 4.7, seed) * H;
-    const pr = 10 + hash(i, 7.9, seed) * 28;
-    const kind = hash(i, 11.1, seed);
-    const g = ax.createRadialGradient(px, py, 2, px, py, pr);
-    if (kind < 0.35) {
-      g.addColorStop(0, "rgba(64, 82, 42, 0.38)");
-      g.addColorStop(1, "rgba(64, 82, 42, 0)");
-    } else if (kind < 0.72) {
-      g.addColorStop(0, "rgba(102, 114, 62, 0.32)");
-      g.addColorStop(1, "rgba(102, 114, 62, 0)");
-    } else {
-      g.addColorStop(0, "rgba(96, 86, 60, 0.28)"); // subtle bare soil / dry grass
-      g.addColorStop(1, "rgba(96, 86, 60, 0)");
-    }
-    ax.fillStyle = g;
-    ax.fillRect(px - pr, py - pr, pr * 2, pr * 2);
-  }
-  addFineNoise(ax, W, H, 15, seed + 5);
-  addFineNoise(bx, W, H, 32, seed + 9);
-
-  const map = toTexture(ac, true);
-  const roughnessMap = toTexture(rc, false);
-  const bumpMap = toTexture(bc, false);
-  return {
-    map, roughnessMap, bumpMap,
-    dispose() { map.dispose(); roughnessMap.dispose(); bumpMap.dispose(); },
-  };
-}
-
-// ---------- 10. Alpha-Cutout Organic Leaf-Cluster Texture for Realistic Trees ----------
-function createFoliageAlphaTexture(seed = 201): THREE.CanvasTexture {
-  const W = 256, H = 256;
-  const [canvas, ctx] = makeCanvas(W, H)!;
-  ctx.clearRect(0, 0, W, H);
-
-  // Paint ~120 overlapping organic tropical leaves radiating in a natural irregular cluster
-  // with dark inner canopy occlusion and sunlit outer leaf tips!
-  for (let i = 0; i < 130; i++) {
-    const a = hash(i, 1.7, seed) * Math.PI * 2;
-    const r = Math.pow(hash(i, 3.9, seed), 0.65) * 92;
-    const cx = W * 0.5 + Math.cos(a) * r;
-    const cy = H * 0.5 + Math.sin(a) * r;
-    const rx = 10 + hash(i, 6.1, seed) * 14;
-    const ry = 5 + hash(i, 8.3, seed) * 8;
-    const rot = a + (hash(i, 10.7, seed) - 0.5) * 1.4;
-
-    // Inner leaves darker (canopy AO), outer leaves brighter (sun-kissed)
-    const distNorm = r / 96;
-    const shade = 0.52 + distNorm * 0.48 + (hash(i, 12.9, seed) - 0.5) * 0.16;
-    const lr = Math.min(255, (148 * shade) | 0);
-    const lg = Math.min(255, (186 * shade) | 0);
-    const lb = Math.min(255, (108 * shade) | 0);
-
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.rotate(rot);
-    ctx.fillStyle = `rgb(${lr},${lg},${lb})`;
-    ctx.beginPath();
-    ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-  }
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 4;
-  tex.needsUpdate = true;
-  return tex;
-}
-
 export interface FacadeTextures {
   glass: PBRTextureSet;
   concrete: PBRTextureSet;
@@ -883,58 +674,6 @@ export function createFacadeTextures(): FacadeTextures | null {
       storefront.dispose();
       roof.dispose();
       paving.dispose();
-    },
-  };
-}
-
-export function createCityTextures(): CityTextures | null {
-  if (typeof document === "undefined") return null;
-  const glass = createGlassFacadeSet({
-    glassBase: [66, 86, 100],
-    spandrelHex: "#46505a",
-    mullionHex: "#2d343c",
-    seed: 11,
-    litChance: 0.24,
-  });
-  const concrete = createConcreteCondoSet(21);
-  const masonry = createMasonryFacadeSet(43);
-  const storefront = createStorefrontSet(67);
-  const designA = createGlassFacadeSet({
-    glassBase: [54, 98, 104],
-    spandrelHex: "#cbc8bf",
-    mullionHex: "#28343a",
-    seed: 91,
-    litChance: 0.34,
-  });
-  const designB = createGlassFacadeSet({
-    glassBase: [86, 72, 62],
-    spandrelHex: "#ccc2b5",
-    mullionHex: "#3a2f29",
-    seed: 97,
-    litChance: 0.34,
-  });
-  const roof = createRoofSet(81);
-  const asphalt = createAsphaltSet(101);
-  const paving = createPavingSet(121);
-  const ground = createUrbanGroundSet(141);
-  const turf = createTurfSet(161);
-  const foliageAlpha = createFoliageAlphaTexture(201);
-
-  return {
-    glass, concrete, masonry, storefront, designA, designB, roof, asphalt, paving, ground, turf, foliageAlpha,
-    dispose() {
-      glass.dispose();
-      concrete.dispose();
-      masonry.dispose();
-      storefront.dispose();
-      designA.dispose();
-      designB.dispose();
-      roof.dispose();
-      asphalt.dispose();
-      paving.dispose();
-      ground.dispose();
-      turf.dispose();
-      foliageAlpha.dispose();
     },
   };
 }

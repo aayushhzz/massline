@@ -17,3 +17,5 @@ harness/.gate.lock
 .wrangler/
 test-results/
 playwright-report/
+coverage/
+.DS_Store
