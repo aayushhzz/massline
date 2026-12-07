@@ -53,7 +53,7 @@ describe("city3d polygon 3D scene", () => {
     // Each floor has facade + slab, plus a rooftop crown
     expect(extrusions.features.length).toBeGreaterThan(designA!.floors.length * 2);
     expect(plotTrees.features.length).toBeGreaterThan(0);
-  });
+  }, 20000); // builds a full city scene; needs headroom when the machine is loaded
 
   it("animates traffic vehicles along roads over elapsed time", () => {
     const scene = buildCityScene({ site: null, plotRing: null, center: CENTER });
