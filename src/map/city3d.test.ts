@@ -117,4 +117,51 @@ describe("city3d polygon 3D scene", () => {
     const rUpperArea = polyArea(rUpper!.geometry.coordinates[0].slice(0, -1).map(([lon, lat]) => lonLatToUtm47N({ lon, lat })));
     expect(rUpperArea).toBeGreaterThan(uArea);
   });
+
+  it("keeps the surrounding city fixed when the plot moves and clears overlapping buildings", () => {
+    const c = lonLatToUtm47N(CENTER);
+    const makeRect = (cx: number, cy: number, hw: number, hh: number) =>
+      [
+        { x: cx - hw, y: cy - hh },
+        { x: cx + hw, y: cy - hh },
+        { x: cx + hw, y: cy + hh },
+        { x: cx - hw, y: cy + hh },
+      ].map(utm47NToLonLat);
+
+    // Real OSM building at (+60, 0) and another fixed OSM building far away at (-80, 0)
+    const bNear = makeRect(c.x + 60, c.y, 12, 12);
+    const bFar = makeRect(c.x - 80, c.y, 12, 12);
+    const site = {
+      buildings: [
+        { kind: "building" as const, coords: [...bNear, bNear[0]], heightM: 20, heightSource: "tag" as const },
+        { kind: "building" as const, coords: [...bFar, bFar[0]], heightM: 20, heightSource: "tag" as const },
+      ],
+      roads: [],
+    };
+
+    const plotAtOrigin = makeRect(c.x, c.y, 14, 12);
+    const plotOnBNear = makeRect(c.x + 60, c.y, 14, 12);
+
+    const s1 = buildCityScene({ site, plotRing: plotAtOrigin, center: CENTER });
+    const s2 = buildCityScene({ site, plotRing: plotOnBNear, center: CENTER });
+
+    // Non-overlapping procedural & OSM buildings stay at the exact same coordinates when the plot moves
+    const key = (f: typeof s1.buildings.features[number]) =>
+      f.geometry.coordinates[0].map(([lon, lat]) => `${lon.toFixed(6)},${lat.toFixed(6)}`).join("|") + `:${f.properties?.top}`;
+    const s1Keys = new Set(s1.buildings.features.map(key));
+    const shared = s2.buildings.features.filter((f) => s1Keys.has(key(f)));
+    expect(shared.length).toBeGreaterThan(s2.buildings.features.length * 0.85);
+
+    // The OSM building at (+60, 0) is present when the plot is at origin, and cleared when the plot moves onto it
+    const hasBuildingNear = (s: typeof s1, tx: number, ty: number) =>
+      s.buildings.features.some((f) => {
+        const ring = f.geometry.coordinates[0];
+        const p = lonLatToUtm47N({ lon: ring[0][0], lat: ring[0][1] });
+        return Math.hypot(p.x - tx, p.y - ty) < 20 && Number(f.properties?.top ?? 0) > 1;
+      });
+    expect(hasBuildingNear(s1, c.x + 60, c.y)).toBe(true);
+    expect(hasBuildingNear(s2, c.x + 60, c.y)).toBe(false);
+    // The untouched OSM building at (-80, 0) remains in place
+    expect(hasBuildingNear(s2, c.x - 80, c.y)).toBe(true);
+  });
 });

@@ -7,10 +7,21 @@ import maplibreWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
 maplibreConfig.WORKER_URL = maplibreWorkerUrl;
 import type { FeatureCollection, Feature, Polygon, LineString, Point } from "geojson";
 import { RULES } from "./rules/table";
-import { type EnvelopeResult, type BuildingType, type RuleId, roadBaseSetback, sideSetbackAt } from "./envelope/envelope";
+import { type EnvelopeResult, type BuildingType, type RuleId, sideSetbackAt } from "./envelope/envelope";
 import { setSourceData, type SourceLike } from "./map/source";
 import { buildCityScene, buildDesignScene, buildTrafficFC, type TrafficAgent } from "./map/city3d";
-import { createStylized3DLayer, TIME_PRESETS, type LookMode, type TimeOfDay } from "./map/stylized3d";
+import { createStylized3DLayer, type LookMode } from "./map/stylized3d";
+import {
+  CINEMATIC_PRESETS,
+  DEFAULT_SIM_MINUTES,
+  currentLocalMinutes,
+  formatClock12,
+  formatClock24,
+  normalizeMinutes,
+  sampleTimeState,
+  type TimeOfDayState,
+  type TimePresetId,
+} from "./map/timeOfDay";
 import { generateDesigns, type Design } from "./designs/designs";
 
 const RULE_IDS: RuleId[] = ["FAR", "HEIGHT_CAP", "ROAD_SETBACK", "SKY_PLANE", "SIDE_REAR_SETBACK"];
@@ -22,7 +33,7 @@ const RULE_LABEL: Record<RuleId, string> = {
   SIDE_REAR_SETBACK: "Side and rear setback",
 };
 import { lonLatToUtm47N, utm47NToLonLat } from "./geometry/projection";
-import { initModel, addVertex, moveVertex, toggleRoad, setRoadWidth, roadsFor, setMode, DEFAULT_ROAD_WIDTH_M, ROAD_WIDTH_RANGE_M, type LL, type Model } from "./state/model";
+import { initModel, addVertex, moveVertex, translatePlot, scalePlot, toggleRoad, setRoadWidth, roadsFor, setMode, DEFAULT_ROAD_WIDTH_M, ROAD_WIDTH_RANGE_M, type LL, type Model } from "./state/model";
 import { bboxAround, bboxKey, loadSite, toGeoJSON, type BBox, type SiteData } from "./site/overpass";
 import { nearestRoad } from "./site/match";
 
@@ -34,15 +45,19 @@ let envResult: EnvelopeResult | null = null;
 let designs: Design[] = [];
 let buildingType: BuildingType = "condo";
 const disabledRules = new Set<RuleId>();
-let showDesign: "envelope" | "A" | "B" = "envelope";
+let showDesign: "envelope" | "A" | "B" = "A";
 let recomputeMs = 0;
 let site: SiteData | null = null;
 let siteBox: BBox | null = null;
-let siteStatus = "Draw a plot to load site context.";
+let siteStatus = "Offline fallback ready";
 let dragIndex: number | null = null;
+let draggingPlot = false;
+let plotDragLastUtm: { x: number; y: number } | null = null;
 let suppressClick = false;
 let prefillSource: Record<number, string> = {};
 let mapReady = false;
+let guideDismissed = false;
+let guideManualOpen = false;
 
 const $ = (id: string) => document.getElementById(id)!;
 const fmt = (n: number, d = 0) => n.toLocaleString("en", { maximumFractionDigits: d, minimumFractionDigits: d });
@@ -61,15 +76,128 @@ const CAMERA_VIEWS: Record<CameraViewId, { zoom: number; pitch: number; bearing:
   aerial: { zoom: 15.6, pitch: 52, bearing: -35 },
 };
 
-let activeCamView: CameraViewId | "tour" = "aerial";
+let activeCamView: CameraViewId | "tour" | null = "aerial";
 let tourTimers: number[] = [];
 let tourRaf: number | null = null;
 let trafficAgents: TrafficAgent[] = [];
 let trafficStarted = false;
 
+// Single shared simulated city time (minutes in [0, 1440)) driving clock, sky, sun, fog, reflections, and windows.
+const SPEED_STEPS = [1, 5, 20, 60] as const;
+const BASE_SIM_MIN_PER_SEC = 0.85; // 1x glides smoothly (~1 sim minute every ~1.2s)
+let simMinutes = DEFAULT_SIM_MINUTES;
+let simPlaying = !IS_TEST;
+let simSpeedIdx = 0;
+let clockUse12h = false;
+let isScrubbingTime = false;
+let timeLoopStarted = false;
+let lastMapPaintUpdateMs = -Infinity;
+
+const PHASE_ICON: Record<TimeOfDayState["phase"]["icon"], string> = {
+  sunrise: "🌅",
+  sun: "☀️",
+  sunset: "🌇",
+  moon: "🌙",
+};
+
+function parseInitialTimeParam(): number {
+  const param = new URLSearchParams(location.search).get("time");
+  if (!param) return DEFAULT_SIM_MINUTES;
+  const preset = CINEMATIC_PRESETS.find((p) => p.id === param.toLowerCase());
+  if (preset) return preset.minutes;
+  const match = /^(\d{1,2}):(\d{2})$/.exec(param.trim());
+  if (match) {
+    const h = Number(match[1]);
+    const m = Number(match[2]);
+    if (Number.isFinite(h) && Number.isFinite(m) && h >= 0 && h < 24 && m >= 0 && m < 60) {
+      return h * 60 + m;
+    }
+  }
+  return DEFAULT_SIM_MINUTES;
+}
+
+function updateClockUI(state: TimeOfDayState) {
+  const card = document.getElementById("city-clock");
+  const digitsEl = document.getElementById("clock-digits");
+  const periodEl = document.getElementById("clock-period");
+  const phaseEl = document.getElementById("clock-phase");
+  const iconEl = document.getElementById("clock-icon");
+  const liveTextEl = document.getElementById("clock-live-text");
+  const sliderEl = document.getElementById("time-slider") as HTMLInputElement | null;
+  const playBtn = document.getElementById("time-play");
+  const speedBtn = document.getElementById("time-speed");
+
+  if (clockUse12h) {
+    const f = formatClock12(state.minutes);
+    if (digitsEl) digitsEl.textContent = f.time;
+    if (periodEl) periodEl.textContent = f.period;
+  } else {
+    if (digitsEl) digitsEl.textContent = formatClock24(state.minutes);
+    if (periodEl) periodEl.textContent = "";
+  }
+  if (phaseEl) phaseEl.textContent = `${state.phase.label} · Simulated`;
+  if (iconEl) iconEl.textContent = PHASE_ICON[state.phase.icon];
+  if (card) {
+    card.classList.toggle("paused", !simPlaying);
+    card.classList.toggle("night", !state.phase.isDay);
+  }
+  if (liveTextEl) liveTextEl.textContent = simPlaying ? "LIVE" : "PAUSED";
+  if (playBtn) playBtn.textContent = simPlaying ? "Pause" : "Play";
+  if (speedBtn) speedBtn.textContent = `${SPEED_STEPS[simSpeedIdx]}×`;
+  if (sliderEl && !isScrubbingTime) {
+    sliderEl.value = String(Math.floor(state.minutes));
+  }
+
+  // Highlight nearest preset if within 22 minutes
+  let activePreset: TimePresetId | null = null;
+  for (const p of CINEMATIC_PRESETS) {
+    const diff = Math.min(Math.abs(state.minutes - p.minutes), 1440 - Math.abs(state.minutes - p.minutes));
+    if (diff <= 22) {
+      activePreset = p.id;
+      break;
+    }
+  }
+  document.querySelectorAll<HTMLButtonElement>("#city-clock button[data-preset]").forEach((btn) => {
+    btn.classList.toggle("on", btn.dataset.preset === activePreset);
+  });
+}
+
+function applySimTime(nextMinutes: number, forceMapPaint = false) {
+  simMinutes = normalizeMinutes(nextMinutes);
+  const state = stylized3D.setTimeMinutes(simMinutes);
+  updateClockUI(state);
+  if (!mapReady) return;
+
+  const now = performance.now();
+  if (forceMapPaint || now - lastMapPaintUpdateMs >= 120) {
+    lastMapPaintUpdateMs = now;
+    map.setPaintProperty("bg", "background-color", state.bgColorHex);
+    map.setPaintProperty("site-roads", "line-color", state.roadColorHex);
+    map.setPaintProperty("site-roads-casing", "line-color", state.sidewalkColorHex);
+    map.setSky(state.mapSky);
+    map.setLight({ anchor: "map", ...state.mapLight });
+  }
+}
+
+function startTimeLoop() {
+  if (timeLoopStarted || IS_TEST) return;
+  timeLoopStarted = true;
+  let lastTs = performance.now();
+  function tick(now: number) {
+    const dtSec = Math.min(0.25, Math.max(0, (now - lastTs) / 1000));
+    lastTs = now;
+    if (simPlaying && dtSec > 0) {
+      applySimTime(simMinutes + dtSec * BASE_SIM_MIN_PER_SEC * SPEED_STEPS[simSpeedIdx], false);
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+}
+
+const INITIAL_TIME_STATE = sampleTimeState(DEFAULT_SIM_MINUTES);
 const map = new MaplibreMap({
   container: "map",
-  style: { version: 8, sources: {}, layers: [{ id: "bg", type: "background", paint: { "background-color": "#7db850" } }] },
+  style: { version: 8, sources: {}, layers: [{ id: "bg", type: "background", paint: { "background-color": INITIAL_TIME_STATE.bgColorHex } }] },
   center: [CENTER.lon, CENTER.lat],
   zoom: IS_TEST ? 16.5 : AERIAL_VIEW.zoom,
   pitch: IS_TEST ? 55 : AERIAL_VIEW.pitch,
@@ -86,10 +214,10 @@ function plotCenter(): LL {
   return { lon: lon / ring.length, lat: lat / ring.length };
 }
 
-function updateCamBar(view: CameraViewId | "tour") {
+function updateCamBar(view: CameraViewId | "tour" | null) {
   activeCamView = view;
   document.querySelectorAll<HTMLButtonElement>("#cam-bar button[data-cam]").forEach((btn) => {
-    btn.classList.toggle("on", btn.dataset.cam === activeCamView);
+    btn.classList.toggle("on", activeCamView !== null && btn.dataset.cam === activeCamView);
   });
 }
 
@@ -99,6 +227,9 @@ function cancelTour() {
   if (tourRaf !== null) {
     cancelAnimationFrame(tourRaf);
     tourRaf = null;
+  }
+  if (activeCamView === "tour") {
+    updateCamBar(null);
   }
 }
 
@@ -240,6 +371,23 @@ function renderCityContext() {
   stylized3D.setCityBuildings(scene.buildings, plotCenter());
 }
 
+function syncVisualGuide() {
+  const el = document.getElementById("visual-guide");
+  if (!el) return;
+  const shouldShow = guideManualOpen || (!IS_TEST && !guideDismissed && !model.valid);
+  el.classList.toggle("hidden", !shouldShow);
+}
+
+function centerHandleFC(ring: LL[] | undefined): FeatureCollection<Point> {
+  if (!ring || ring.length < 3) return empty() as FeatureCollection<Point>;
+  let lon = 0, lat = 0;
+  for (const p of ring) { lon += p.lon; lat += p.lat; }
+  return {
+    type: "FeatureCollection",
+    features: [{ type: "Feature", properties: {}, geometry: { type: "Point", coordinates: [lon / ring.length, lat / ring.length] } }],
+  };
+}
+
 function pointsFC(draft: LL[]): FeatureCollection<Point> {
   return {
     type: "FeatureCollection",
@@ -334,76 +482,47 @@ function render() {
     renderCityContext();
   }
   setData("plot-points", pointsFC(model.draft));
+  setData("plot-center-handle", centerHandleFC(model.valid?.ring));
   setData("road-mids", edgeMidsFC(model.valid?.ring, model.roads));
   if (mapReady) map.setLayoutProperty("road-mids", "visibility", model.mode === "edit" ? "visible" : "none");
+  syncVisualGuide();
   renderPanel();
 }
 
-// ---------- panel ----------
+// ---------- ultra-minimalistic studio panel ----------
 const designHtml = (d: Design) => `
   <div class="design ${d.pass ? "pass" : "fail"}">
-    <h3>${d.id}: ${d.name} <span class="verdict">${d.pass ? "PASS" : "FAIL"}</span></h3>
-    <dl>
-      <dt>Floors</dt><dd>${d.floors.length} floors</dd>
-      <dt>Height</dt><dd>${fmt(d.heightM, 1)} m</dd>
-      <dt>GFA per floor</dt><dd>${d.floors.map((f) => fmt(f.areaM2)).join(", ") || "none"} m²</dd>
-      <dt>GFA total</dt><dd>${fmt(d.gfaM2)} m²</dd>
-      <dt>Footprint (ground)</dt><dd>${fmt(d.footprintM2)} m²</dd>
-      <dt>Open space</dt><dd>${fmt(d.openSpacePct)}% of total floor area</dd>
-      <dt>FAR used</dt><dd>${d.farUsed.toFixed(2)} : 1</dd>
-    </dl>
-    <ul class="checks">${d.checklist
-      .map((c) => `<li class="${c.pass === null ? "skip" : c.pass ? "ok" : "bad"}"><strong>${c.rule}</strong>: ${c.pass === null ? "rule off" : c.pass ? "pass" : "FAIL"}<br>required ${c.required}; actual ${c.actual}<br><span class="muted small">${c.source}</span></li>`)
-      .join("")}</ul>
+    <div class="design-top">
+      <span class="design-name">${d.id} · ${d.name}</span>
+      <span class="verdict">${d.pass ? "PASS" : "FAIL"}</span>
+    </div>
+    <div class="design-metrics">${d.floors.length}F · ${fmt(d.heightM, 1)}m · ${fmt(d.gfaM2)} m² · FAR ${d.farUsed.toFixed(2)}</div>
+    <details>
+      <summary><span>Checklist (${d.checklist.filter((c) => c.pass === true).length}/${d.checklist.filter((c) => c.pass !== null).length})</span><span>▾</span></summary>
+      <ul class="checks">${d.checklist
+        .map((c) => `<li class="${c.pass === null ? "skip" : c.pass ? "ok" : "bad"}"><strong>${c.rule}</strong> · ${c.pass === null ? "rule off" : c.pass ? "pass" : "FAIL"} (${c.actual})</li>`)
+        .join("")}</ul>
+    </details>
   </div>`;
 
-// Source row per rule (sources/rules.md). ASSUMED rules say so instead of showing a citation.
 const RULES_MD = "https://github.com/aayushhzz/massline/blob/main/sources/rules.md";
-const RULE_SRC: Record<RuleId, { ids: string; status: string }> = {
-  FAR: { ids: "P01", status: "VERIFIED" },
-  HEIGHT_CAP: { ids: "no statutory cap in ย.9", status: "DESIGN" },
-  ROAD_SETBACK: { ids: "F02–F05", status: "VERIFIED" },
-  SKY_PLANE: { ids: "K01", status: "VERIFIED" },
-  SIDE_REAR_SETBACK: { ids: "S01–S03", status: "VERIFIED" },
+const RULE_SRC: Record<RuleId, { ids: string; short: string }> = {
+  FAR: { ids: "P01", short: `${RULES.FAR_MAX}:1` },
+  HEIGHT_CAP: { ids: "80m", short: `${RULES.HEIGHT_CAP_M}m` },
+  ROAD_SETBACK: { ids: "F02–F05", short: "Road" },
+  SKY_PLANE: { ids: "K01", short: `${RULES.SKY_PLANE_RATIO}×` },
+  SIDE_REAR_SETBACK: { ids: "S01–S03", short: "Side" },
 };
 
-// One rule row: label, value with units, citation link, and the number it gives for this plot.
-function ruleRow(r: RuleId, area: number | undefined, buildingType: BuildingType): string {
+function ruleRow(r: RuleId): string {
   const src = RULE_SRC[r];
-  let value = "";
-  let number = "";
-  if (r === "FAR") {
-    value = `${RULES.FAR_MAX} : 1`;
-    number = area ? `Max floor area = ${RULES.FAR_MAX} × ${fmt(area)} m² = ${fmt(RULES.FAR_MAX * area)} m²` : "Draw a plot to see the number.";
-  } else if (r === "HEIGHT_CAP") {
-    value = `${RULES.HEIGHT_CAP_M} m`;
-    number = `Max height = ${RULES.HEIGHT_CAP_M} m, ${Math.floor(RULES.HEIGHT_CAP_M / RULES.FLOOR_TO_FLOOR_M)} floors at ${RULES.FLOOR_TO_FLOOR_M} m each`;
-  } else if (r === "ROAD_SETBACK") {
-    value = "6 m from road centerline (road < 10 m), 0.1 × W from edge (10–20 m), 2 m (> 20 m); 6 m from 23 m height";
-    const roads = roadWidths();
-    number = roads.length
-      ? roads
-          .map((w) => `Road ${fmt(w, 1)} m → ${fmt(roadBaseSetback(w, 0, RULES), 1)} m from plot edge${w < 10 ? " (6.0 m from centerline)" : ""}`)
-          .join("; ")
-      : "No road edge marked.";
-  } else if (r === "SKY_PLANE") {
-    value = `${RULES.SKY_PLANE_RATIO} × (W + d)`;
-    const roads = roadWidths();
-    number = roads.length ? roads.map((w) => `Road ${fmt(w, 1)} m: slope ${RULES.SKY_PLANE_RATIO} × (${fmt(w, 1)} + d)`).join("; ") : "No road edge marked.";
-  } else {
-    value = `${RULES.SIDE_SETBACK_OPEN_LE9_M} / ${RULES.SIDE_SETBACK_OPEN_9TO23_M} / ${RULES.SIDE_SETBACK_HIGHRISE_M} m`;
-    number = `Ground side setback (${buildingType}) = ${fmt(sideSetbackAt(0, buildingType, RULES), 1)} m`;
-  }
   const cite = r === "HEIGHT_CAP"
-    ? `<span class="tag">${src.status}</span> ${src.ids}`
-    : `<a href="${RULES_MD}" target="_blank" rel="noopener">${src.ids} (${src.status})</a>`;
-  return `<label class="row"><input type="checkbox" data-rule="${r}" ${disabledRules.has(r) ? "" : "checked"}> <strong>${RULE_LABEL[r]}</strong></label>
-    <p class="small">Value: ${value}. Source: ${cite}.</p>
-    <p class="small muted">${number}</p>`;
-}
-
-function roadWidths(): number[] {
-  return roadsFor(model).map((r) => r.widthM);
+    ? src.ids
+    : `<a href="${RULES_MD}" target="_blank" rel="noopener">${src.ids}</a>`;
+  return `<div class="rule-row">
+    <label><input type="checkbox" data-rule="${r}" ${disabledRules.has(r) ? "" : "checked"}> ${RULE_LABEL[r]}</label>
+    <span class="rule-meta">${src.short} · ${cite}</span>
+  </div>`;
 }
 
 function renderPanel() {
@@ -415,87 +534,96 @@ function renderPanel() {
 
   const v = model.valid;
   const plotLine = v
-    ? `Plot ${fmt(v.areaM2)} m², ${v.ring.length} corners.`
-    : `Draw at least 3 corners. Area must be 100–50,000 m².`;
+    ? `Plot ${fmt(v.areaM2)} m² · ${v.ring.length} corners`
+    : `No plot · click map to draw`;
   const err = model.error
-    ? `<p class="err" role="alert">${model.error}${v ? " The envelope still shows the last valid plot." : ""}</p>`
+    ? `<p class="err" role="alert">${model.error}</p>`
     : "";
-  const roadRows = v
-    ? roadsFor(model)
-        .map((r) => {
-          const src = prefillSource[r.edgeIndex] ?? "default (assumed)";
-          return `<label class="row">Edge ${r.edgeIndex + 1} road width
-            <input type="number" data-edge="${r.edgeIndex}" min="${ROAD_WIDTH_RANGE_M.min}" max="${ROAD_WIDTH_RANGE_M.max}" step="0.5" value="${r.widthM}"> m
-            <span class="muted">${src}</span></label>`;
-        })
-        .join("")
+  const roadList = v ? roadsFor(model) : [];
+  const roadCard = roadList.length
+    ? `<section class="card">
+        <div class="card-head"><span class="card-title">Roads</span><span class="rule-meta">${roadList.map((r) => `Road ${fmt(r.widthM, 1)} m`).join(" · ")}</span></div>
+        ${roadList
+          .map((r) => `<label class="road-row"><span>Edge ${r.edgeIndex + 1}</span><span><input type="number" data-edge="${r.edgeIndex}" min="${ROAD_WIDTH_RANGE_M.min}" max="${ROAD_WIDTH_RANGE_M.max}" step="0.5" value="${r.widthM}"> m</span></label>`)
+          .join("")}
+      </section>`
     : "";
-  const roadHint = v
-    ? roadsFor(model).length
-      ? roadRows
-      : `<p class="muted">No road edge yet. In Edit mode, click an edge's dot to mark it as facing a road.</p>`
+
+  const envCard = envResult && v
+    ? `<section class="card">
+        <div class="card-head"><span class="card-title">Envelope</span><span class="rule-meta">${fmt(recomputeMs, 1)} ms</span></div>
+        <div class="kpis">
+          <div class="kpi"><div class="kpi-l">Floors</div><div class="kpi-v">${envResult.floors.length}</div></div>
+          <div class="kpi"><div class="kpi-l">Height</div><div class="kpi-v">${fmt(envResult.heightM, 1)} m</div></div>
+          <div class="kpi"><div class="kpi-l">Max GFA</div><div class="kpi-v">${fmt(envResult.gfaM2)} m²</div></div>
+          <div class="kpi"><div class="kpi-l">FAR</div><div class="kpi-v">${fmt(envResult.gfaM2 / v.areaM2, 2)} / ${RULES.FAR_MAX}</div></div>
+        </div>
+      </section>`
     : "";
-  const env = envResult
-    ? `<dl>
-        <dt>Floors in envelope</dt><dd>${envResult.floors.length} floors</dd>
-        <dt>Height of envelope</dt><dd>${fmt(envResult.heightM, 1)} m</dd>
-        <dt>Max GFA (FAR used)</dt><dd>${fmt(envResult.gfaM2)} m² (${fmt(envResult.gfaM2 / (v?.areaM2 ?? 1), 2)} : 1 vs FAR ${RULES.FAR_MAX} : 1, verified P01)</dd>
-        <dt>Envelope volume</dt><dd>${fmt(envResult.volumeM3)} m³</dd>
-        <dt>Recompute</dt><dd>${fmt(recomputeMs, 1)} ms</dd>
-      </dl>`
-    : `<p class="muted">No envelope until a valid plot exists.</p>`;
+
+  const designsCard = designs.length
+    ? `<section class="card">
+        <div class="card-head"><span class="card-title">Designs</span></div>
+        <div class="seg-3">
+          <button id="show-env" class="${showDesign === "envelope" ? "on" : ""}">Envelope</button>
+          <button id="show-A" class="${showDesign === "A" ? "on" : ""}">Show A</button>
+          <button id="show-B" class="${showDesign === "B" ? "on" : ""}">Show B</button>
+        </div>
+        ${designs.map(designHtml).join("")}
+      </section>`
+    : "";
+
+  const xformRow = v
+    ? `<div class="xform-row">
+        <span class="xform-label">Resize / drag plot</span>
+        <span class="xform-btns">
+          <button id="plot-smaller" title="Shrink plot 10%">−</button>
+          <button id="plot-bigger" title="Enlarge plot 10%">+</button>
+        </span>
+      </div>`
+    : "";
+
   panel.innerHTML = `
-    <section>
-      <h2>Plot</h2>
-      <p>${plotLine}</p>
-      <p class="small muted">Zone ย.9 (R.9): ที่ดินประเภทที่อยู่อาศัยหนาแน่นมาก (high-density residential land). Scope zone from sources/rules.md. The plot's location inside the zone is not checked yet.</p>
+    <div class="brand">
+      <span class="brand-title">Massline</span>
+      <span class="zone-pill">Bangkok ย.9</span>
+    </div>
+    <section class="card">
+      <div class="card-head"><span class="card-title">Plot</span></div>
+      <div class="stat-line">${plotLine}</div>
       ${err}
-      <div class="btns">
-        <button id="mode-draw" class="${model.mode === "draw" ? "on" : ""}">Draw corners</button>
-        <button id="mode-edit" class="${model.mode === "edit" ? "on" : ""}">Edit roads</button>
-        <button id="example">Example plot</button>
-        <button id="fly-in">Aerial fly-in</button>
-        <button id="clear">Clear</button>
+      <div class="seg">
+        <button id="mode-draw" class="${model.mode === "draw" ? "on" : ""}">Draw</button>
+        <button id="mode-edit" class="${model.mode === "edit" ? "on" : ""}">Roads</button>
       </div>
-      <p class="muted">${model.mode === "draw" ? "Click the map to add corners. Drag a corner to move it." : "Click a grey dot on an edge to mark it as a road. Drag a corner to move it."}</p>
-    </section>
-    <section>
-      <h2>Roads</h2>
-      ${roadHint}
-    </section>
-    <section>
-      <h2>Envelope <span class="tag">VERIFIED ย.9</span></h2>
-      ${env}
-      <p class="muted small">Verified (rules.md): FAR ${RULES.FAR_MAX} : 1 (P01); open space ≥ ${RULES.OPEN_SPACE_MIN_OF_GFA * 100}% of total floor area (P02); road setback (F02–F05); sky plane ${RULES.SKY_PLANE_RATIO} × (W + d) (K01); boundary side setback ${RULES.SIDE_SETBACK_OPEN_LE9_M} m to 9 m, ${RULES.SIDE_SETBACK_OPEN_9TO23_M} m to 23 m, ${RULES.SIDE_SETBACK_HIGHRISE_M} m at 23 m+ (S01–S03).</p>
-      <p class="muted small">Design defaults (no statutory value in ย.9): ${RULES.HEIGHT_CAP_M} m search height cap; ${RULES.FLOOR_TO_FLOOR_M} m floor-to-floor.</p>
-    </section>
-    <section>
-      <h2>Rules <span class="tag">BMA 2556 · ย.9</span></h2>
-      <label class="row">Building type
-        <select id="btype">
-          <option value="condo"${buildingType === "condo" ? " selected" : ""}>Condo (open walls, 2 m side)</option>
-          <option value="office"${buildingType === "office" ? " selected" : ""}>Office (solid walls up to 15 m, 0.5 m side; G8 design call)</option>
-        </select>
-      </label>
-      ${RULE_IDS.map((r) => ruleRow(r, v?.areaM2, buildingType)).join("")}
-      <p class="muted small">Unticking a rule removes it from the envelope and both designs.</p>
-    </section>
-    <section>
-      <h2>Designs <span class="tag">Concept</span></h2>
-      <div class="btns">
-        <button id="show-env" class="${showDesign === "envelope" ? "on" : ""}">Envelope only</button>
-        <button id="show-A" class="${showDesign === "A" ? "on" : ""}">Show A</button>
-        <button id="show-B" class="${showDesign === "B" ? "on" : ""}">Show B</button>
+      <div class="btn-row">
+        <button id="example" class="${v ? "" : "primary"}" style="flex:1">Example plot</button>
+        <button id="clear" ${model.draft.length ? "" : "disabled"}>Clear</button>
       </div>
-      ${designs.length ? designs.map(designHtml).join("") : `<p class="muted">Designs appear once the plot is valid.</p>`}
+      ${xformRow}
     </section>
-    <section>
-      <h2>Site context <span class="tag">OSM</span></h2>
-      <p>${siteStatus}</p>
-      <div class="btns"><button id="export-site" ${site ? "" : "disabled"}>Export site as fallback GeoJSON</button></div>
-      <p class="muted small">Save the download as public/site-fallback.geojson to ship it as the offline fallback.</p>
-    </section>`;
-  $("export-site").onclick = () => exportSite();
+    ${envCard}
+    ${roadCard}
+    ${designsCard}
+    <section class="card">
+      <div class="card-head"><span class="card-title">Rules</span></div>
+      <select id="btype" aria-label="Building type">
+        <option value="condo"${buildingType === "condo" ? " selected" : ""}>Condo</option>
+        <option value="office"${buildingType === "office" ? " selected" : ""}>Office</option>
+      </select>
+      <div class="setback-pill">Ground side setback (${buildingType}) = ${fmt(sideSetbackAt(0, buildingType, RULES), 1)} m</div>
+      <details ${v ? "" : "open"}>
+        <summary><span>Toggle rules (${RULE_IDS.length - disabledRules.size}/${RULE_IDS.length})</span><span>▾</span></summary>
+        ${RULE_IDS.map((r) => ruleRow(r)).join("")}
+      </details>
+    </section>
+    <div class="panel-foot">
+      <span>${siteStatus}</span>
+      <button id="export-site" ${site ? "" : "disabled"}>Export</button>
+    </div>`;
+
+  const exportBtn = document.getElementById("export-site");
+  if (exportBtn) exportBtn.onclick = () => exportSite();
   panel.querySelectorAll<HTMLInputElement>("input[data-rule]").forEach((cb) => {
     cb.onchange = () => {
       const r = cb.dataset.rule as RuleId;
@@ -508,27 +636,58 @@ function renderPanel() {
     buildingType = (e.target as HTMLSelectElement).value as BuildingType;
     render();
   };
-  $("show-env").onclick = () => {
-    showDesign = "envelope";
-    render();
-    if (!IS_TEST) setCameraView("aerial", 1100);
-  };
-  $("show-A").onclick = () => {
-    showDesign = "A";
-    render();
-    if (!IS_TEST) setCameraView("front", 1200);
-  };
-  $("show-B").onclick = () => {
-    showDesign = "B";
-    render();
-    if (!IS_TEST) setCameraView("front", 1200);
-  };
+  const showEnvBtn = document.getElementById("show-env");
+  if (showEnvBtn) {
+    showEnvBtn.onclick = () => {
+      showDesign = "envelope";
+      render();
+      if (!IS_TEST) setCameraView("aerial", 1100);
+    };
+  }
+  const showABtn = document.getElementById("show-A");
+  if (showABtn) {
+    showABtn.onclick = () => {
+      showDesign = "A";
+      render();
+      if (!IS_TEST) setCameraView("front", 1200);
+    };
+  }
+  const showBBtn = document.getElementById("show-B");
+  if (showBBtn) {
+    showBBtn.onclick = () => {
+      showDesign = "B";
+      render();
+      if (!IS_TEST) setCameraView("front", 1200);
+    };
+  }
+  const smallerBtn = document.getElementById("plot-smaller");
+  if (smallerBtn) {
+    smallerBtn.onclick = () => {
+      model = scalePlot(model, 0.9);
+      render();
+    };
+  }
+  const biggerBtn = document.getElementById("plot-bigger");
+  if (biggerBtn) {
+    biggerBtn.onclick = () => {
+      model = scalePlot(model, 1.1);
+      render();
+    };
+  }
 
   $("mode-draw").onclick = () => { model = setMode(model, "draw"); render(); };
   $("mode-edit").onclick = () => { model = setMode(model, "edit"); render(); };
   $("example").onclick = () => { loadExample(); };
-  $("fly-in").onclick = () => { playAerialFlyIn(); };
-  $("clear").onclick = () => { model = initModel(); prefillSource = {}; site = null; siteBox = null; siteStatus = "Draw a plot to load site context."; render(); };
+  $("clear").onclick = () => {
+    dragIndex = null;
+    draggingPlot = false;
+    plotDragLastUtm = null;
+    map.dragPan.enable();
+    showDesign = "A";
+    model = initModel();
+    prefillSource = {};
+    render();
+  };
   panel.querySelectorAll<HTMLInputElement>("input[data-edge]").forEach((input) => {
     const applyWidth = () => {
       const idx = Number(input.dataset.edge);
@@ -611,15 +770,10 @@ function prefillFromOsm(edge: number) {
 }
 
 map.on("load", () => {
-  map.setLight({ anchor: "map", color: "#fff6e5", intensity: 0.55, position: [1.35, 205, 40] });
-  map.setSky({
-    "sky-color": "#6ec1f0",
-    "horizon-color": "#d8eefc",
-    "fog-color": "#cfe7f5",
-    "sky-horizon-blend": 0.45,
-    "horizon-fog-blend": 0.65,
-    "fog-ground-blend": 0.55,
-  });
+  simMinutes = parseInitialTimeParam();
+  const initTime = sampleTimeState(simMinutes);
+  map.setLight({ anchor: "map", ...initTime.mapLight });
+  map.setSky(initTime.mapSky);
 
   map.addSource("site-grass", { type: "geojson", data: empty() });
   map.addSource("site-roads", { type: "geojson", data: empty() });
@@ -634,6 +788,7 @@ map.on("load", () => {
   map.addSource("design", { type: "geojson", data: empty() });
   map.addSource("road-lines", { type: "geojson", data: empty() });
   map.addSource("plot-points", { type: "geojson", data: empty() });
+  map.addSource("plot-center-handle", { type: "geojson", data: empty() });
   map.addSource("road-mids", { type: "geojson", data: empty() });
 
   // 1. Grass, parks, and landscaped plot ground (low 3D turf pad)
@@ -779,10 +934,63 @@ map.on("load", () => {
     id: "plot-points", type: "circle", source: "plot-points",
     paint: { "circle-radius": 7, "circle-color": "#c0392b", "circle-stroke-color": "#fff", "circle-stroke-width": 2 },
   });
+  map.addLayer({
+    id: "plot-center-handle", type: "circle", source: "plot-center-handle",
+    paint: { "circle-radius": 9, "circle-color": "#f09d51", "circle-opacity": 0.9, "circle-stroke-color": "#ffffff", "circle-stroke-width": 2 },
+  });
   mapReady = true;
+  applySimTime(simMinutes, true);
+  // Load real Bangkok site context immediately on startup so the city never swaps/morphs when the user starts drawing.
+  ensureSite([CENTER]);
   render();
   startTrafficLoop();
-  // Wire World Gacha-style look & lighting toolbar (Plain + Lines / Line Art / Plain, Day / Dusk / Night, Ink)
+  startTimeLoop();
+
+  // Wire Floating Top-Left City Clock & Interactive Time Controls
+  const timeSlider = document.getElementById("time-slider") as HTMLInputElement | null;
+  if (timeSlider) {
+    timeSlider.onpointerdown = () => { isScrubbingTime = true; };
+    const endScrub = () => { isScrubbingTime = false; };
+    timeSlider.onpointerup = endScrub;
+    timeSlider.onpointercancel = endScrub;
+    timeSlider.onblur = endScrub;
+    timeSlider.onchange = endScrub;
+    timeSlider.oninput = () => applySimTime(Number(timeSlider.value), true);
+  }
+  const timePlay = document.getElementById("time-play");
+  if (timePlay) {
+    timePlay.onclick = () => {
+      simPlaying = !simPlaying;
+      applySimTime(simMinutes, true);
+    };
+  }
+  const timeSpeed = document.getElementById("time-speed");
+  if (timeSpeed) {
+    timeSpeed.onclick = () => {
+      simSpeedIdx = (simSpeedIdx + 1) % SPEED_STEPS.length;
+      if (!simPlaying) simPlaying = true;
+      applySimTime(simMinutes, false);
+    };
+  }
+  const timeNow = document.getElementById("time-now");
+  if (timeNow) {
+    timeNow.onclick = () => applySimTime(currentLocalMinutes(), true);
+  }
+  const formatToggle = document.getElementById("clock-format-toggle");
+  if (formatToggle) {
+    formatToggle.onclick = () => {
+      clockUse12h = !clockUse12h;
+      applySimTime(simMinutes, false);
+    };
+  }
+  document.querySelectorAll<HTMLButtonElement>("#city-clock button[data-preset]").forEach((btn) => {
+    btn.onclick = () => {
+      const preset = CINEMATIC_PRESETS.find((p) => p.id === btn.dataset.preset);
+      if (preset) applySimTime(preset.minutes, true);
+    };
+  });
+
+  // Wire compact top-right Look & Ink controls
   document.querySelectorAll<HTMLButtonElement>("#style-bar button[data-look]").forEach((btn) => {
     btn.onclick = () => {
       const next = btn.dataset.look as LookMode;
@@ -792,23 +1000,35 @@ map.on("load", () => {
       });
     };
   });
-  document.querySelectorAll<HTMLButtonElement>("#style-bar button[data-time]").forEach((btn) => {
-    btn.onclick = () => {
-      const next = btn.dataset.time as TimeOfDay;
-      const tp = TIME_PRESETS[next];
-      stylized3D.setTime(next);
-      map.setPaintProperty("bg", "background-color", tp.bgColor);
-      map.setSky(tp.sky);
-      map.setLight({ anchor: "map", ...tp.mapLight });
-      document.querySelectorAll<HTMLButtonElement>("#style-bar button[data-time]").forEach((b) => {
-        b.classList.toggle("on", b.dataset.time === next);
-      });
-    };
-  });
   const inkSlider = document.getElementById("ink-slider") as HTMLInputElement | null;
   if (inkSlider) {
     inkSlider.oninput = () => stylized3D.setLineOpacity(Number(inkSlider.value) / 100);
   }
+  // Wire Visual Guide buttons
+  const vgExample = document.getElementById("vg-example");
+  if (vgExample) {
+    vgExample.onclick = () => {
+      guideManualOpen = false;
+      loadExample();
+    };
+  }
+  const vgClose = document.getElementById("vg-close");
+  if (vgClose) {
+    vgClose.onclick = () => {
+      guideDismissed = true;
+      guideManualOpen = false;
+      syncVisualGuide();
+    };
+  }
+  const vgToggle = document.getElementById("vg-toggle");
+  if (vgToggle) {
+    vgToggle.onclick = () => {
+      guideManualOpen = !guideManualOpen;
+      if (guideManualOpen) guideDismissed = false;
+      syncVisualGuide();
+    };
+  }
+
   // Wire 1-on-1 building view bar (Front / Back / Left / Right / Top / Aerial / Tour)
   document.querySelectorAll<HTMLButtonElement>("#cam-bar button[data-cam]").forEach((btn) => {
     btn.onclick = () => {
@@ -820,7 +1040,11 @@ map.on("load", () => {
   map.on("dragstart", () => cancelTour());
   map.on("wheel", () => cancelTour());
   // Test hook for the A8 browser test: read-only access to the map and the model.
-  (window as unknown as { __test: unknown }).__test = { map: () => map, model: () => model };
+  (window as unknown as { __test: unknown }).__test = {
+    map: () => map,
+    model: () => model,
+    setTimeMinutes: (m: number) => applySimTime(m, true),
+  };
   // ?example=1 loads the example plot on start (used for screenshots and demos).
   if (new URLSearchParams(location.search).has("example")) loadExample();
   else if (!IS_TEST) playAerialFlyIn(CENTER);
@@ -848,29 +1072,68 @@ map.on("click", (e) => {
 });
 
 map.on("mouseenter", "plot-points", () => { map.getCanvas().style.cursor = "grab"; });
-map.on("mouseleave", "plot-points", () => { if (dragIndex === null) map.getCanvas().style.cursor = ""; });
+map.on("mouseleave", "plot-points", () => { if (dragIndex === null && !draggingPlot) map.getCanvas().style.cursor = ""; });
+map.on("mouseenter", "plot-center-handle", () => { if (dragIndex === null) map.getCanvas().style.cursor = "move"; });
+map.on("mouseleave", "plot-center-handle", () => { if (dragIndex === null && !draggingPlot) map.getCanvas().style.cursor = ""; });
+map.on("mouseenter", "plot-fill", () => { if (dragIndex === null && !draggingPlot && model.valid) map.getCanvas().style.cursor = "move"; });
+map.on("mouseleave", "plot-fill", () => { if (dragIndex === null && !draggingPlot) map.getCanvas().style.cursor = ""; });
 map.on("mouseenter", "road-mids", () => { if (model.mode === "edit") map.getCanvas().style.cursor = "pointer"; });
-map.on("mouseleave", "road-mids", () => { map.getCanvas().style.cursor = ""; });
+map.on("mouseleave", "road-mids", () => { if (dragIndex === null && !draggingPlot) map.getCanvas().style.cursor = ""; });
 
 map.on("mousedown", "plot-points", (e: MapMouseEvent & { features?: { properties: Record<string, unknown> }[] }) => {
   e.preventDefault();
   dragIndex = Number(e.features?.[0]?.properties?.i);
+  draggingPlot = false;
   map.dragPan.disable();
   map.getCanvas().style.cursor = "grabbing";
 });
+
+const startPlotDrag = (e: MapMouseEvent) => {
+  if (dragIndex !== null || !model.valid) return;
+  const cornerHits = map.queryRenderedFeatures(e.point, { layers: ["plot-points"] });
+  if (cornerHits.length > 0) return;
+  if (model.mode === "edit") {
+    const roadHits = map.queryRenderedFeatures(e.point, { layers: ["road-mids"] });
+    if (roadHits.length > 0) return;
+  }
+  e.preventDefault();
+  draggingPlot = true;
+  plotDragLastUtm = lonLatToUtm47N({ lon: e.lngLat.lng, lat: e.lngLat.lat });
+  map.dragPan.disable();
+  map.getCanvas().style.cursor = "grabbing";
+};
+map.on("mousedown", "plot-center-handle", startPlotDrag);
+map.on("mousedown", "plot-fill", startPlotDrag);
+
 map.on("mousemove", (e) => {
-  if (dragIndex === null) return;
-  const prev = model.valid?.ring.length ?? 0;
-  model = moveVertex(model, dragIndex, { lon: e.lngLat.lng, lat: e.lngLat.lat });
-  if ((model.valid?.ring.length ?? 0) !== prev) prefillSource = {};
-  render();
+  if (dragIndex !== null) {
+    const prev = model.valid?.ring.length ?? 0;
+    model = moveVertex(model, dragIndex, { lon: e.lngLat.lng, lat: e.lngLat.lat });
+    if ((model.valid?.ring.length ?? 0) !== prev) prefillSource = {};
+    render();
+    return;
+  }
+  if (draggingPlot && plotDragLastUtm) {
+    const cur = lonLatToUtm47N({ lon: e.lngLat.lng, lat: e.lngLat.lat });
+    const dx = cur.x - plotDragLastUtm.x;
+    const dy = cur.y - plotDragLastUtm.y;
+    if (Math.abs(dx) > 0.05 || Math.abs(dy) > 0.05) {
+      plotDragLastUtm = cur;
+      model = translatePlot(model, dx, dy);
+      render();
+    }
+  }
 });
-map.on("mouseup", () => {
-  if (dragIndex === null) return;
+const endPlotOrVertexDrag = () => {
+  if (dragIndex === null && !draggingPlot) return;
   dragIndex = null;
+  draggingPlot = false;
+  plotDragLastUtm = null;
   suppressClick = true;
   map.dragPan.enable();
   map.getCanvas().style.cursor = "";
-});
+};
+map.on("mouseup", endPlotOrVertexDrag);
+window.addEventListener("mouseup", endPlotOrVertexDrag);
 
 renderPanel();

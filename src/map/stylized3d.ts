@@ -1,6 +1,7 @@
-// World Gacha-inspired Three.js custom layer for MapLibre GL JS:
-// flat-shaded architectural meshes + crisp EdgesGeometry ink outlines + foreground LOD
-// + Day / Dusk / Night lighting presets and Plain+Lines / Line Art / Plain look modes.
+// Stylized Cinematic 3D Three.js custom layer for MapLibre GL JS:
+// custom GLSL architectural & Fresnel glass shaders, procedural window facade rhythm + warm night glow,
+// dynamic visible sun disk & atmospheric halo, height/distance aerial perspective fog, ACES filmic tone mapping,
+// crisp foreground EdgesGeometry outlines, and continuous 24-hour synchronized Time-of-Day lighting.
 import * as THREE from "three";
 import {
   MercatorCoordinate,
@@ -10,6 +11,11 @@ import {
 } from "maplibre-gl";
 import type { Feature, FeatureCollection, Polygon } from "geojson";
 import type { LL } from "../state/model";
+import {
+  DEFAULT_SIM_MINUTES,
+  sampleTimeState,
+  type TimeOfDayState,
+} from "./timeOfDay";
 
 export type LookMode = "color-lines" | "line-art" | "plain";
 export type TimeOfDay = "day" | "dusk" | "night";
@@ -22,14 +28,15 @@ export interface LookPreset {
 }
 
 export const LOOK_PRESETS: Record<LookMode, LookPreset> = {
-  "color-lines": { id: "color-lines", label: "Plain + Lines", showLines: true, paperClay: false },
+  "color-lines": { id: "color-lines", label: "Cinematic + Ink", showLines: true, paperClay: false },
   "line-art": { id: "line-art", label: "Line Art", showLines: true, paperClay: true },
-  plain: { id: "plain", label: "Plain", showLines: false, paperClay: false },
+  plain: { id: "plain", label: "Cinematic", showLines: false, paperClay: false },
 };
 
 export interface TimePreset {
   id: TimeOfDay;
   label: string;
+  minutes: number;
   bgColor: string;
   sky: {
     "sky-color": string;
@@ -55,88 +62,42 @@ export interface TimePreset {
   inkColor: number;
 }
 
+function rgbToHexNum(c: { r: number; g: number; b: number }): number {
+  const r = Math.round(Math.max(0, Math.min(1, c.r)) * 255);
+  const g = Math.round(Math.max(0, Math.min(1, c.g)) * 255);
+  const b = Math.round(Math.max(0, Math.min(1, c.b)) * 255);
+  return (r << 16) | (g << 8) | b;
+}
+
+function presetFromMinutes(id: TimeOfDay, label: string, minutes: number): TimePreset {
+  const s = sampleTimeState(minutes);
+  return {
+    id,
+    label,
+    minutes,
+    bgColor: s.bgColorHex,
+    sky: s.mapSky,
+    mapLight: s.mapLight,
+    hemiSky: rgbToHexNum(s.hemiSky),
+    hemiGround: rgbToHexNum(s.hemiGround),
+    hemiIntensity: s.hemiIntensity,
+    sunColor: rgbToHexNum(s.sunColor),
+    sunIntensity: s.sunIntensity,
+    sunPos: [s.lightDir[0] * 240, s.lightDir[1] * 240, s.lightDir[2] * 240],
+    fillColor: rgbToHexNum(s.fillColor),
+    fillIntensity: s.fillIntensity,
+    cityEmissive: 0xffc470,
+    cityEmissiveIntensity: s.windowGlow * 0.25,
+    designEmissive: 0xffd98a,
+    designEmissiveIntensity: s.windowGlow * 0.36,
+    inkColor: rgbToHexNum(s.inkColor),
+  };
+}
+
 export const TIME_PRESETS: Record<TimeOfDay, TimePreset> = {
-  day: {
-    id: "day",
-    label: "Day",
-    bgColor: "#7db850",
-    sky: {
-      "sky-color": "#6ec1f0",
-      "horizon-color": "#d8eefc",
-      "fog-color": "#cfe7f5",
-      "sky-horizon-blend": 0.45,
-      "horizon-fog-blend": 0.65,
-      "fog-ground-blend": 0.55,
-    },
-    mapLight: { color: "#fff6e5", intensity: 0.55, position: [1.35, 205, 40] },
-    hemiSky: 0xdff2ff,
-    hemiGround: 0x6b7a5e,
-    hemiIntensity: 0.95,
-    sunColor: 0xfff6e0,
-    sunIntensity: 1.15,
-    sunPos: [140, 220, 90],
-    fillColor: 0xaad4ff,
-    fillIntensity: 0.35,
-    cityEmissive: 0x000000,
-    cityEmissiveIntensity: 0,
-    designEmissive: 0x000000,
-    designEmissiveIntensity: 0,
-    inkColor: 0x16191f,
-  },
-  dusk: {
-    id: "dusk",
-    label: "Dusk",
-    bgColor: "#536d4b",
-    sky: {
-      "sky-color": "#2f3d6e",
-      "horizon-color": "#f08c55",
-      "fog-color": "#d88a68",
-      "sky-horizon-blend": 0.55,
-      "horizon-fog-blend": 0.7,
-      "fog-ground-blend": 0.6,
-    },
-    mapLight: { color: "#ffae70", intensity: 0.5, position: [1.5, 250, 18] },
-    hemiSky: 0x7b88c8,
-    hemiGround: 0x4b3b34,
-    hemiIntensity: 0.72,
-    sunColor: 0xff9a52,
-    sunIntensity: 1.35,
-    sunPos: [-220, 75, 110],
-    fillColor: 0x6b7fd9,
-    fillIntensity: 0.45,
-    cityEmissive: 0xffb35c,
-    cityEmissiveIntensity: 0.12,
-    designEmissive: 0xffcf7a,
-    designEmissiveIntensity: 0.22,
-    inkColor: 0x1a1524,
-  },
-  night: {
-    id: "night",
-    label: "Night",
-    bgColor: "#1d2928",
-    sky: {
-      "sky-color": "#0b1224",
-      "horizon-color": "#1e2e4f",
-      "fog-color": "#16223b",
-      "sky-horizon-blend": 0.5,
-      "horizon-fog-blend": 0.7,
-      "fog-ground-blend": 0.65,
-    },
-    mapLight: { color: "#8fb2ff", intensity: 0.32, position: [1.3, 180, 48] },
-    hemiSky: 0x2e4575,
-    hemiGround: 0x151b26,
-    hemiIntensity: 0.55,
-    sunColor: 0x9ec0ff,
-    sunIntensity: 0.65,
-    sunPos: [100, 180, -120],
-    fillColor: 0x425b99,
-    fillIntensity: 0.3,
-    cityEmissive: 0xffc870,
-    cityEmissiveIntensity: 0.24,
-    designEmissive: 0xffe29c,
-    designEmissiveIntensity: 0.36,
-    inkColor: 0x090d16,
-  },
+  day: presetFromMinutes("day", "Day", 12 * 60 + 30),
+  dusk: presetFromMinutes("dusk", "Dusk", 17 * 60 + 52),
+  night: presetFromMinutes("night", "Night", 21 * 60 + 30),
 };
 
 export interface LocalOrigin {
@@ -201,6 +162,38 @@ export function isInForeground(
   return dx * dx + dy * dy <= radiusM * radiusM;
 }
 
+type MaterialTag = "glass" | "terracotta" | "stucco" | "slab" | "roof" | "plinth" | "skyline";
+
+function matParamsFor(tag: string | undefined, colorHex: string): { gloss: number; windowMask: number } {
+  switch (tag as MaterialTag | undefined) {
+    case "glass":
+      return { gloss: 0.9, windowMask: 0.95 };
+    case "terracotta":
+      return { gloss: 0.22, windowMask: 0.62 };
+    case "stucco":
+      return { gloss: 0.14, windowMask: 0.5 };
+    case "skyline":
+      return { gloss: 0.55, windowMask: 0.7 };
+    case "roof":
+      return { gloss: 0.42, windowMask: 0.0 };
+    case "slab":
+      return { gloss: 0.16, windowMask: 0.0 };
+    case "plinth":
+      return { gloss: 0.1, windowMask: 0.0 };
+    default: {
+      // Fallback heuristic if caller passes untagged GeoJSON
+      const c = colorHex.toLowerCase();
+      if (c.startsWith("#2") || c.startsWith("#3") || c.startsWith("#4")) return { gloss: 0.72, windowMask: 0.8 };
+      return { gloss: 0.22, windowMask: 0.5 };
+    }
+  }
+}
+
+function hashSeed(x: number, y: number): number {
+  const s = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
+  return s - Math.floor(s);
+}
+
 function mergeNonIndexedMeshGeoms(geoms: THREE.BufferGeometry[]): THREE.BufferGeometry | null {
   if (geoms.length === 0) return null;
   let totalVerts = 0;
@@ -208,14 +201,17 @@ function mergeNonIndexedMeshGeoms(geoms: THREE.BufferGeometry[]): THREE.BufferGe
   const positions = new Float32Array(totalVerts * 3);
   const normals = new Float32Array(totalVerts * 3);
   const colors = new Float32Array(totalVerts * 3);
+  const mats = new Float32Array(totalVerts * 4);
   let offset = 0;
   for (const g of geoms) {
     const pos = g.attributes.position as THREE.BufferAttribute;
     const norm = g.attributes.normal as THREE.BufferAttribute;
     const col = g.attributes.color as THREE.BufferAttribute;
+    const mat = g.attributes.aMat as THREE.BufferAttribute;
     positions.set(pos.array as Float32Array, offset * 3);
     normals.set(norm.array as Float32Array, offset * 3);
     colors.set(col.array as Float32Array, offset * 3);
+    mats.set(mat.array as Float32Array, offset * 4);
     offset += pos.count;
     g.dispose();
   }
@@ -223,6 +219,7 @@ function mergeNonIndexedMeshGeoms(geoms: THREE.BufferGeometry[]): THREE.BufferGe
   merged.setAttribute("position", new THREE.BufferAttribute(positions, 3));
   merged.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
   merged.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  merged.setAttribute("aMat", new THREE.BufferAttribute(mats, 4));
   return merged;
 }
 
@@ -258,8 +255,8 @@ export interface BuildBundleOptions {
 }
 
 /**
- * Convert a GeoJSON FeatureCollection of extruded Polygons (with `base`, `top`, optional `color`)
- * into a single merged vertex-colored BufferGeometry + a single merged EdgesGeometry for ink lines.
+ * Convert a GeoJSON FeatureCollection of extruded Polygons (with `base`, `top`, optional `color`, `mat`)
+ * into a single merged BufferGeometry (with vertex colors + PBR/shader `aMat` metadata) + EdgesGeometry.
  */
 export function buildExtrudedBundle(
   fc: FeatureCollection,
@@ -277,7 +274,7 @@ export function buildExtrudedBundle(
 
   for (const f of fc.features as Feature<Polygon>[]) {
     if (!f.geometry || f.geometry.type !== "Polygon") continue;
-    const props = (f.properties ?? {}) as { base?: number; top?: number; color?: string };
+    const props = (f.properties ?? {}) as { base?: number; top?: number; color?: string; mat?: string };
     const base = Number(props.base ?? 0);
     const top = Number(props.top ?? 0);
     const depth = top - base;
@@ -318,15 +315,27 @@ export function buildExtrudedBundle(
     if (nonIndexed !== raw) raw.dispose();
     nonIndexed.computeVertexNormals();
 
-    tmpColor.set(typeof props.color === "string" ? props.color : opts.defaultColor);
+    const colorStr = typeof props.color === "string" ? props.color : opts.defaultColor;
+    tmpColor.set(colorStr);
+    const { gloss, windowMask } = matParamsFor(props.mat, colorStr);
+    const centroid = ringCentroid(outer);
+    const bSeed = hashSeed(Math.round(centroid.x * 0.25), Math.round(centroid.y * 0.25));
+    const hNorm = Math.min(1, top / 64);
+
     const count = nonIndexed.attributes.position.count;
     const colArr = new Float32Array(count * 3);
+    const matArr = new Float32Array(count * 4);
     for (let i = 0; i < count; i++) {
       colArr[i * 3] = tmpColor.r;
       colArr[i * 3 + 1] = tmpColor.g;
       colArr[i * 3 + 2] = tmpColor.b;
+      matArr[i * 4] = gloss;
+      matArr[i * 4 + 1] = windowMask;
+      matArr[i * 4 + 2] = bSeed;
+      matArr[i * 4 + 3] = hNorm;
     }
     nonIndexed.setAttribute("color", new THREE.BufferAttribute(colArr, 3));
+    nonIndexed.setAttribute("aMat", new THREE.BufferAttribute(matArr, 4));
     meshGeoms.push(nonIndexed);
     featureCount++;
   }
@@ -339,6 +348,286 @@ export function buildExtrudedBundle(
   };
 }
 
+// ---------- Stylized Cinematic Architectural GLSL Shaders ----------
+
+const ARCH_VERT = /* glsl */ `
+attribute vec4 aMat;
+varying vec3 vWorldPos;
+varying vec3 vNormal;
+varying vec3 vColor;
+varying vec4 vMat;
+
+void main() {
+  vWorldPos = position;
+  vNormal = normalize(normal);
+  vColor = color;
+  vMat = aMat;
+  gl_Position = projectionMatrix * vec4(position, 1.0);
+}
+`;
+
+const ARCH_FRAG = /* glsl */ `
+precision highp float;
+
+uniform vec3 uCameraPos;
+uniform vec3 uLightDir;
+uniform vec3 uSunDir;
+uniform vec3 uSunColor;
+uniform float uSunIntensity;
+uniform vec3 uHemiSky;
+uniform vec3 uHemiGround;
+uniform float uHemiIntensity;
+uniform vec3 uFillDir;
+uniform vec3 uFillColor;
+uniform float uFillIntensity;
+uniform vec3 uSkyZenith;
+uniform vec3 uSkyHorizon;
+uniform vec3 uFogColor;
+uniform float uFogDensity;
+uniform float uWindowGlow;
+uniform float uExposure;
+uniform float uPaperClay;
+uniform vec3 uPaperColor;
+uniform float uIsSubject;
+
+varying vec3 vWorldPos;
+varying vec3 vNormal;
+varying vec3 vColor;
+varying vec4 vMat;
+
+float hash21(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+vec3 acesToneMap(vec3 x) {
+  const float a = 2.51;
+  const float b = 0.03;
+  const float c = 2.43;
+  const float d = 0.59;
+  const float e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+vec3 sampleSky(vec3 dir) {
+  float h = clamp(dir.y * 0.9 + 0.12, 0.0, 1.0);
+  vec3 sky = mix(uSkyHorizon, uSkyZenith, pow(h, 0.62));
+  // Subtle warm sun glow in sky reflections
+  float sunAmt = max(dot(dir, uSunDir), 0.0);
+  sky += uSunColor * pow(sunAmt, 14.0) * 0.65 * max(0.0, uSunDir.y * 2.5 + 0.35);
+  return sky;
+}
+
+void main() {
+  vec3 N = normalize(vNormal);
+  if (!gl_FrontFacing) N = -N;
+
+  vec3 toCam = uCameraPos - vWorldPos;
+  float dist = length(toCam);
+  vec3 V = toCam / max(dist, 0.001);
+
+  float gloss = vMat.x;
+  float winMask = vMat.y;
+  float bSeed = vMat.z;
+
+  // Paper-clay look mode ("Line Art")
+  if (uPaperClay > 0.5) {
+    float ndl = dot(N, uLightDir) * 0.5 + 0.5;
+    float ao = mix(0.84, 1.0, smoothstep(0.0, 12.0, vWorldPos.y));
+    vec3 col = uPaperColor * (0.58 + 0.42 * ndl) * ao;
+    float fogT = 1.0 - exp(-pow(max(0.0, dist - 220.0) * 0.0012, 1.45));
+    col = mix(col, vec3(0.95, 0.94, 0.91), clamp(fogT * 0.65, 0.0, 0.72));
+    gl_FragColor = vec4(col, 1.0);
+    return;
+  }
+
+  // Base architectural albedo with subtle per-building warmth variation and vertical gradient
+  vec3 baseCol = vColor;
+  float warmShift = (bSeed - 0.5) * 0.07;
+  baseCol *= vec3(1.0 + warmShift, 1.0 + warmShift * 0.35, 1.0 - warmShift * 0.7);
+  float heightGrad = mix(0.91, 1.06, clamp(vWorldPos.y / 48.0, 0.0, 1.0));
+  baseCol *= heightGrad;
+
+  // Procedural architectural facade windows (vertical walls only)
+  float isWall = 1.0 - smoothstep(0.35, 0.65, abs(N.y));
+  float inWindow = 0.0;
+  float litWindow = 0.0;
+  vec3 winWarmth = vec3(1.0, 0.80, 0.48);
+
+  if (isWall > 0.05 && winMask > 0.05 && vWorldPos.y > 0.4) {
+    float uWall = abs(N.x) > abs(N.z) ? vWorldPos.z : vWorldPos.x;
+    float bayW = mix(3.1, 2.35, step(0.75, winMask));
+    float floorH = 3.2;
+
+    float bayIdx = floor(uWall / bayW);
+    float floorIdx = floor(vWorldPos.y / floorH);
+    vec2 cellUV = vec2(fract(uWall / bayW), fract(vWorldPos.y / floorH));
+
+    // Glass towers have wider curtain-wall panes; terracotta/stucco have framed recessed windows
+    float padX = mix(0.20, 0.08, step(0.75, winMask));
+    float padY0 = mix(0.26, 0.14, step(0.75, winMask));
+    float padY1 = mix(0.84, 0.90, step(0.75, winMask));
+
+    float mx = smoothstep(padX, padX + 0.05, cellUV.x) * (1.0 - smoothstep(1.0 - padX - 0.05, 1.0 - padX, cellUV.x));
+    float my = smoothstep(padY0, padY0 + 0.05, cellUV.y) * (1.0 - smoothstep(padY1 - 0.05, padY1, cellUV.y));
+    inWindow = mx * my * isWall * winMask;
+
+    // Slight darkening of mullions/frames and subtle tint on recessed panes
+    float paneRnd = hash21(vec2(bayIdx + floor(bSeed * 97.0), floorIdx + floor(bSeed * 53.0)));
+    vec3 glassTint = mix(baseCol * 0.58, baseCol * vec3(0.72, 0.84, 0.96), step(0.75, winMask));
+    baseCol = mix(baseCol, glassTint * (0.90 + 0.20 * paneRnd), inWindow * 0.72);
+
+    // Warm interior window lights at sunset / blue hour / night
+    float occupancy = hash21(vec2(bayIdx * 1.37 + floor(bSeed * 131.0), floorIdx * 2.13 + floor(bSeed * 71.0)));
+    float floorCluster = hash21(vec2(floorIdx, floor(bSeed * 89.0)));
+    float threshold = mix(0.46, 0.30, uIsSubject); // subject design feels lively & welcoming
+    float isLit = step(threshold, occupancy * 0.72 + floorCluster * 0.28);
+    // Slightly soften window edges for cozy interior glow
+    float innerGlow = smoothstep(0.0, 0.3, mx * my);
+    litWindow = inWindow * isLit * innerGlow * (0.68 + 0.32 * paneRnd);
+
+    // Curated interior light temperatures: warm honey amber, cozy cream, occasional soft cool office
+    float tempRnd = hash21(vec2(bayIdx + 17.0, floorIdx * 3.1 + bSeed * 29.0));
+    winWarmth = tempRnd < 0.62
+      ? vec3(1.00, 0.76, 0.42)
+      : (tempRnd < 0.88 ? vec3(1.00, 0.88, 0.66) : vec3(0.78, 0.89, 1.00));
+  }
+
+  // Stylized physical lighting: soft wrapped sun + cool/warm hemisphere + opposite fill
+  float rawNdl = dot(N, uLightDir);
+  float wrapNdl = clamp((rawNdl + 0.28) / 1.28, 0.0, 1.0);
+  float sunTerm = pow(wrapNdl, 1.15);
+
+  float hemiT = N.y * 0.5 + 0.5;
+  vec3 hemiLight = mix(uHemiGround, uHemiSky, hemiT) * uHemiIntensity;
+  float fillNdl = max(dot(N, uFillDir), 0.0);
+  vec3 fillLight = uFillColor * fillNdl * uFillIntensity;
+  vec3 directLight = uSunColor * sunTerm * uSunIntensity;
+
+  // Street-level ambient occlusion for grounded architectural weight
+  float groundAO = mix(0.76, 1.0, smoothstep(0.0, 10.5, vWorldPos.y));
+  vec3 lit = baseCol * (hemiLight * groundAO + directLight + fillLight * 0.85);
+
+  // Fresnel Sky & Sun Reflections (glossy glass, windows, brushed metal roofs)
+  float effGloss = clamp(max(gloss * 0.75, inWindow * 0.92), 0.0, 1.0);
+  float ndv = max(dot(N, V), 0.0);
+  float fresnel = pow(1.0 - ndv, 3.2);
+  vec3 R = reflect(-V, N);
+  vec3 envRefl = sampleSky(R);
+
+  // Subtle warm city bounce in reflections at night
+  envRefl += vec3(0.28, 0.19, 0.10) * uWindowGlow * (1.0 - clamp(R.y, 0.0, 1.0)) * 0.45;
+
+  float reflStrength = effGloss * mix(0.14, 0.72, fresnel);
+  lit = mix(lit, envRefl, clamp(reflStrength, 0.0, 0.78));
+
+  // Crisp sun specular glint on reflective glass & metallic roofs
+  vec3 H = normalize(uLightDir + V);
+  float specPow = mix(18.0, 72.0, effGloss);
+  float spec = pow(max(dot(N, H), 0.0), specPow) * effGloss * (0.25 + 0.75 * fresnel);
+  lit += uSunColor * spec * uSunIntensity * 0.75;
+
+  // Subtle architectural rim highlight on roof parapets & subject design
+  float roofRim = smoothstep(0.7, 1.0, N.y) * 0.05 * uSunIntensity;
+  lit += uSkyHorizon * roofRim;
+
+  // Emissive warm windows (smoothly scaled by continuous time-of-day windowGlow)
+  float glowAmt = uWindowGlow * (1.0 + uIsSubject * 0.28);
+  lit += winWarmth * litWindow * glowAmt * 2.15;
+
+  // Height-aware & distance-based atmospheric perspective fog
+  float heightAtten = exp(-max(0.0, vWorldPos.y) * 0.009);
+  float fogDist = max(0.0, dist - 220.0);
+  float fogFactor = 1.0 - exp(-pow(fogDist * 0.00125 * uFogDensity, 1.35));
+  fogFactor = clamp(fogFactor * mix(0.50, 1.0, heightAtten), 0.0, 0.78);
+
+  // Subtle warm sun-scatter haze toward the sun direction
+  float sunScatter = pow(max(dot(-V, uSunDir), 0.0), 3.2) * max(0.0, uSunDir.y * 2.2 + 0.45);
+  vec3 fogCol = mix(uFogColor, uSunColor, clamp(sunScatter * 0.45, 0.0, 0.48));
+  lit = mix(lit, fogCol, fogFactor);
+
+  // Restrained ACES filmic tone mapping & gamma encoding
+  lit *= uExposure;
+  lit = acesToneMap(lit);
+  lit = pow(lit, vec3(1.0 / 2.2));
+
+  gl_FragColor = vec4(lit, 1.0);
+}
+`;
+
+// ---------- Frosted Architectural Glass Envelope Shader ----------
+
+const ENV_VERT = /* glsl */ `
+varying vec3 vWorldPos;
+varying vec3 vNormal;
+void main() {
+  vWorldPos = position;
+  vNormal = normalize(normal);
+  gl_Position = projectionMatrix * vec4(position, 1.0);
+}
+`;
+
+const ENV_FRAG = /* glsl */ `
+precision highp float;
+uniform vec3 uCameraPos;
+uniform vec3 uSkyHorizon;
+uniform vec3 uBaseColor;
+varying vec3 vWorldPos;
+varying vec3 vNormal;
+
+void main() {
+  vec3 N = normalize(vNormal);
+  if (!gl_FrontFacing) N = -N;
+  vec3 V = normalize(uCameraPos - vWorldPos);
+  float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.2);
+  float floorBand = smoothstep(0.92, 1.0, fract(vWorldPos.y / 3.2));
+  vec3 col = mix(uBaseColor, mix(vec3(0.75, 0.92, 1.0), uSkyHorizon, 0.35), fresnel * 0.65);
+  col += vec3(0.28, 0.42, 0.56) * floorBand * 0.35;
+  float alpha = clamp(0.20 + fresnel * 0.34 + floorBand * 0.12, 0.18, 0.58);
+  gl_FragColor = vec4(col, alpha);
+}
+`;
+
+// ---------- Dynamic Stylized Sun Disk & Atmospheric Glow Shader ----------
+
+const SUN_VERT = /* glsl */ `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  vec4 clip = projectionMatrix * modelMatrix * vec4(position, 1.0);
+  // Pin to the far sky plane behind all buildings while never clipping past the frustum far plane.
+  clip.z = clip.w * 0.9992;
+  gl_Position = clip;
+}
+`;
+
+const SUN_FRAG = /* glsl */ `
+precision highp float;
+uniform vec3 uSunColor;
+uniform vec3 uHorizonColor;
+uniform float uVisibility;
+varying vec2 vUv;
+
+void main() {
+  vec2 p = vUv * 2.0 - 1.0;
+  float r = length(p);
+  if (r > 1.0 || uVisibility <= 0.005) discard;
+
+  // Crisp glowing solar disk + wide soft atmospheric halo
+  float disk = 1.0 - smoothstep(0.16, 0.24, r);
+  float innerGlow = exp(-r * 3.2) * 0.88;
+  float outerHalo = pow(max(0.0, 1.0 - r), 2.1) * 0.48;
+
+  vec3 coreCol = mix(uSunColor, vec3(1.0, 0.97, 0.90), disk * 0.8);
+  vec3 haloCol = mix(uHorizonColor, uSunColor, 0.6);
+  vec3 col = coreCol * (disk * 1.45 + innerGlow) + haloCol * outerHalo;
+  float alpha = clamp((disk + innerGlow * 0.95 + outerHalo) * uVisibility, 0.0, 1.0);
+
+  gl_FragColor = vec4(col, alpha);
+}
+`;
+
 export interface Stylized3DController {
   layer: CustomLayerInterface;
   setCityBuildings(fc: FeatureCollection, focusLL: LL): void;
@@ -346,16 +635,48 @@ export interface Stylized3DController {
   setEnvelope(fc: FeatureCollection): void;
   setLook(look: LookMode): void;
   setTime(time: TimeOfDay): void;
+  setTimeMinutes(minutes: number): TimeOfDayState;
   setLineOpacity(opacity: number): void;
-  getState(): { look: LookMode; time: TimeOfDay; lineOpacity: number; foregroundRadiusM: number };
+  getState(): { look: LookMode; time: TimeOfDay; minutes: number; lineOpacity: number; foregroundRadiusM: number };
   dispose(): void;
 }
 
 const PAPER_CLAY_CITY = 0xf1eee6;
 const PAPER_CLAY_DESIGN = 0xffffff;
 const ENVELOPE_COLOR = 0x3b82c4;
-const ENVELOPE_LINE_COLOR = 0x1e5c99;
+const ENVELOPE_LINE_COLOR = 0x4ca2eb;
 const FOREGROUND_RADIUS_M = 220;
+
+function createArchMaterial(isSubject: boolean, paperHex: number): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    vertexShader: ARCH_VERT,
+    fragmentShader: ARCH_FRAG,
+    vertexColors: true,
+    side: THREE.DoubleSide,
+    uniforms: {
+      uCameraPos: { value: new THREE.Vector3(0, 180, 240) },
+      uLightDir: { value: new THREE.Vector3(0.5, 0.75, 0.35).normalize() },
+      uSunDir: { value: new THREE.Vector3(0.5, 0.75, 0.35).normalize() },
+      uSunColor: { value: new THREE.Color(0xfff4dd) },
+      uSunIntensity: { value: 1.3 },
+      uHemiSky: { value: new THREE.Color(0xcde8ff) },
+      uHemiGround: { value: new THREE.Color(0x6b705e) },
+      uHemiIntensity: { value: 0.9 },
+      uFillDir: { value: new THREE.Vector3(-0.6, 0.45, -0.6).normalize() },
+      uFillColor: { value: new THREE.Color(0x8bb6e8) },
+      uFillIntensity: { value: 0.38 },
+      uSkyZenith: { value: new THREE.Color(0x4b90d4) },
+      uSkyHorizon: { value: new THREE.Color(0xd7eaf7) },
+      uFogColor: { value: new THREE.Color(0xcfe3f2) },
+      uFogDensity: { value: 0.6 },
+      uWindowGlow: { value: 0.0 },
+      uExposure: { value: 1.08 },
+      uPaperClay: { value: 0.0 },
+      uPaperColor: { value: new THREE.Color(paperHex) },
+      uIsSubject: { value: isSubject ? 1.0 : 0.0 },
+    },
+  });
+}
 
 export function createStylized3DLayer(id: string, originLL: LL): Stylized3DController {
   const origin = makeLocalOrigin(originLL);
@@ -371,28 +692,45 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
     .scale(new THREE.Vector3(origin.meterScale, -origin.meterScale, origin.meterScale))
     .multiply(rotX);
 
-  // Lights
-  const hemi = new THREE.HemisphereLight(0xdff2ff, 0x6b7a5e, 0.95);
-  const sun = new THREE.DirectionalLight(0xfff6e0, 1.15);
-  sun.position.set(140, 220, 90);
-  const fill = new THREE.DirectionalLight(0xaad4ff, 0.35);
-  fill.position.set(-140, 90, -100);
-  scene.add(hemi, sun, fill);
-
   // Materials
-  const cityMat = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, side: THREE.DoubleSide });
-  const designMat = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, side: THREE.DoubleSide });
-  const envelopeMat = new THREE.MeshLambertMaterial({
-    color: ENVELOPE_COLOR,
+  const cityMat = createArchMaterial(false, PAPER_CLAY_CITY);
+  const designMat = createArchMaterial(true, PAPER_CLAY_DESIGN);
+  const envelopeMat = new THREE.ShaderMaterial({
+    vertexShader: ENV_VERT,
+    fragmentShader: ENV_FRAG,
     transparent: true,
-    opacity: 0.34,
     depthWrite: false,
-    flatShading: true,
     side: THREE.DoubleSide,
+    uniforms: {
+      uCameraPos: { value: new THREE.Vector3(0, 180, 240) },
+      uSkyHorizon: { value: new THREE.Color(0xd7eaf7) },
+      uBaseColor: { value: new THREE.Color(ENVELOPE_COLOR) },
+    },
   });
-  const cityLineMat = new THREE.LineBasicMaterial({ color: 0x16191f, transparent: true, opacity: 0.85 });
-  const designLineMat = new THREE.LineBasicMaterial({ color: 0x101318, transparent: true, opacity: 0.95 });
-  const envelopeLineMat = new THREE.LineBasicMaterial({ color: ENVELOPE_LINE_COLOR, transparent: true, opacity: 0.82 });
+  const cityLineMat = new THREE.LineBasicMaterial({ color: 0x1c2028, transparent: true, opacity: 0.32 });
+  const designLineMat = new THREE.LineBasicMaterial({ color: 0x101318, transparent: true, opacity: 0.55 });
+  const envelopeLineMat = new THREE.LineBasicMaterial({ color: ENVELOPE_LINE_COLOR, transparent: true, opacity: 0.84 });
+
+  // Visible stylized Sun Disk & Atmospheric Halo billboard
+  const sunGeom = new THREE.PlaneGeometry(240, 240);
+  const sunMat = new THREE.ShaderMaterial({
+    vertexShader: SUN_VERT,
+    fragmentShader: SUN_FRAG,
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    uniforms: {
+      uSunColor: { value: new THREE.Color(0xffb463) },
+      uHorizonColor: { value: new THREE.Color(0xf5a569) },
+      uVisibility: { value: 1.0 },
+    },
+  });
+  const sunMesh = new THREE.Mesh(sunGeom, sunMat);
+  sunMesh.frustumCulled = false;
+  sunMesh.renderOrder = 0;
+  scene.add(sunMesh);
 
   // Groups
   let cityMesh: THREE.Mesh | null = null;
@@ -403,46 +741,61 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
   let envelopeLines: THREE.LineSegments | null = null;
 
   let look: LookMode = "color-lines";
-  let time: TimeOfDay = "day";
-  let lineOpacity = 0.85;
+  let time: TimeOfDay = "dusk";
+  let simMinutes: number = DEFAULT_SIM_MINUTES;
+  let timeState: TimeOfDayState = sampleTimeState(simMinutes);
+  let lineOpacity = 0.32;
+
+  const camLocal = new THREE.Vector3(0, 180, 240);
+  const invProj = new THREE.Matrix4();
+  const eyeClip = new THREE.Vector4();
+  const sunVec = new THREE.Vector3();
+
+  function syncShaderUniforms(mat: THREE.ShaderMaterial, lp: LookPreset, s: TimeOfDayState) {
+    mat.uniforms.uLightDir.value.set(s.lightDir[0], s.lightDir[1], s.lightDir[2]);
+    mat.uniforms.uSunDir.value.set(s.sunDir[0], s.sunDir[1], s.sunDir[2]);
+    mat.uniforms.uSunColor.value.setRGB(s.sunColor.r, s.sunColor.g, s.sunColor.b);
+    mat.uniforms.uSunIntensity.value = s.sunIntensity;
+    mat.uniforms.uHemiSky.value.setRGB(s.hemiSky.r, s.hemiSky.g, s.hemiSky.b);
+    mat.uniforms.uHemiGround.value.setRGB(s.hemiGround.r, s.hemiGround.g, s.hemiGround.b);
+    mat.uniforms.uHemiIntensity.value = s.hemiIntensity;
+    mat.uniforms.uFillDir.value.set(-s.lightDir[0], 0.48, -s.lightDir[2]).normalize();
+    mat.uniforms.uFillColor.value.setRGB(s.fillColor.r, s.fillColor.g, s.fillColor.b);
+    mat.uniforms.uFillIntensity.value = s.fillIntensity;
+    mat.uniforms.uSkyZenith.value.setRGB(s.skyZenith.r, s.skyZenith.g, s.skyZenith.b);
+    mat.uniforms.uSkyHorizon.value.setRGB(s.skyHorizon.r, s.skyHorizon.g, s.skyHorizon.b);
+    mat.uniforms.uFogColor.value.setRGB(s.fogColor.r, s.fogColor.g, s.fogColor.b);
+    mat.uniforms.uFogDensity.value = s.fogDensity;
+    mat.uniforms.uWindowGlow.value = s.windowGlow;
+    mat.uniforms.uExposure.value = s.exposure;
+    mat.uniforms.uPaperClay.value = lp.paperClay ? 1.0 : 0.0;
+  }
 
   function applyLookAndTime() {
     const lp = LOOK_PRESETS[look];
-    const tp = TIME_PRESETS[time];
+    const s = timeState;
 
-    hemi.color.setHex(tp.hemiSky);
-    hemi.groundColor.setHex(tp.hemiGround);
-    hemi.intensity = lp.paperClay ? 1.1 : tp.hemiIntensity;
+    syncShaderUniforms(cityMat, lp, s);
+    syncShaderUniforms(designMat, lp, s);
 
-    sun.color.setHex(lp.paperClay ? 0xffffff : tp.sunColor);
-    sun.intensity = lp.paperClay ? 0.75 : tp.sunIntensity;
-    sun.position.set(tp.sunPos[0], tp.sunPos[1], tp.sunPos[2]);
+    envelopeMat.uniforms.uSkyHorizon.value.setRGB(s.skyHorizon.r, s.skyHorizon.g, s.skyHorizon.b);
 
-    fill.color.setHex(lp.paperClay ? 0xeef3ff : tp.fillColor);
-    fill.intensity = lp.paperClay ? 0.25 : tp.fillIntensity;
-
-    cityMat.vertexColors = !lp.paperClay;
-    cityMat.color.setHex(lp.paperClay ? PAPER_CLAY_CITY : 0xffffff);
-    cityMat.emissive.setHex(lp.paperClay ? 0x000000 : tp.cityEmissive);
-    cityMat.emissiveIntensity = lp.paperClay ? 0 : tp.cityEmissiveIntensity;
-    cityMat.needsUpdate = true;
-
-    designMat.vertexColors = !lp.paperClay;
-    designMat.color.setHex(lp.paperClay ? PAPER_CLAY_DESIGN : 0xffffff);
-    designMat.emissive.setHex(lp.paperClay ? 0x000000 : tp.designEmissive);
-    designMat.emissiveIntensity = lp.paperClay ? 0 : tp.designEmissiveIntensity;
-    designMat.needsUpdate = true;
+    sunMat.uniforms.uSunColor.value.setRGB(s.sunColor.r, s.sunColor.g, s.sunColor.b);
+    sunMat.uniforms.uHorizonColor.value.setRGB(s.skyHorizon.r, s.skyHorizon.g, s.skyHorizon.b);
+    sunMat.uniforms.uVisibility.value = lp.paperClay ? 0.0 : s.sunVisibility;
+    sunMesh.visible = !lp.paperClay && s.sunVisibility > 0.005;
 
     const showLines = lp.showLines && lineOpacity > 0.01;
-    cityLineMat.color.setHex(tp.inkColor);
-    cityLineMat.opacity = lineOpacity;
+    const inkHex = rgbToHexNum(s.inkColor);
+    cityLineMat.color.setHex(inkHex);
+    cityLineMat.opacity = lp.paperClay ? Math.max(0.7, lineOpacity) : lineOpacity;
     cityLineMat.visible = showLines;
 
-    designLineMat.color.setHex(tp.inkColor);
-    designLineMat.opacity = Math.min(1, lineOpacity + 0.12);
+    designLineMat.color.setHex(inkHex);
+    designLineMat.opacity = lp.paperClay ? Math.min(1, lineOpacity + 0.15) : Math.min(0.85, lineOpacity + 0.18);
     designLineMat.visible = showLines;
 
-    envelopeLineMat.opacity = showLines ? Math.min(0.95, lineOpacity + 0.05) : 0.45;
+    envelopeLineMat.opacity = showLines ? Math.min(0.95, lineOpacity + 0.45) : 0.65;
 
     if (cityLines) cityLines.visible = showLines;
     if (designLines) designLines.visible = showLines;
@@ -500,9 +853,30 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
       applyLookAndTime();
     },
     render(_gl: WebGL2RenderingContext, options: CustomRenderMethodInput) {
-      if (!renderer) return;
+      if (!renderer || !mapRef) return;
       const m = new THREE.Matrix4().fromArray(options.defaultProjectionData.mainMatrix as unknown as number[]);
       camera.projectionMatrix.copy(m).multiply(modelMatrix);
+
+      // Extract exact camera eye position in local Three.js metres from inverse(P * V * modelMatrix)
+      if (Math.abs(camera.projectionMatrix.determinant()) > 1e-12) {
+        invProj.copy(camera.projectionMatrix).invert();
+        eyeClip.set(0, 0, 1, 0).applyMatrix4(invProj);
+        if (Math.abs(eyeClip.w) > 1e-8) {
+          camLocal.set(eyeClip.x / eyeClip.w, eyeClip.y / eyeClip.w, eyeClip.z / eyeClip.w);
+          cityMat.uniforms.uCameraPos.value.copy(camLocal);
+          designMat.uniforms.uCameraPos.value.copy(camLocal);
+          envelopeMat.uniforms.uCameraPos.value.copy(camLocal);
+        }
+      }
+
+      // Position & orient the visible stylized Sun Disk along the live solar direction
+      if (sunMesh.visible) {
+        const s = timeState;
+        sunVec.set(s.sunDir[0], Math.max(0.05, s.sunDir[1]), s.sunDir[2]).normalize();
+        sunMesh.position.copy(camLocal).addScaledVector(sunVec, 600);
+        sunMesh.lookAt(camLocal);
+      }
+
       renderer.resetState();
       renderer.render(scene, camera);
     },
@@ -517,7 +891,7 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
     layer,
     setCityBuildings(fc: FeatureCollection, focusLL: LL) {
       const bundle = buildExtrudedBundle(fc, origin, {
-        defaultColor: "#d6c3a1",
+        defaultColor: "#e4d8c4",
         focusLL,
         foregroundRadiusM: FOREGROUND_RADIUS_M,
         edgeThresholdDeg: 20,
@@ -526,7 +900,7 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
     },
     setDesign(fc: FeatureCollection) {
       const bundle = buildExtrudedBundle(fc, origin, {
-        defaultColor: "#d99252",
+        defaultColor: "#cc7a4b",
         foregroundRadiusM: Infinity,
         edgeThresholdDeg: 15,
       });
@@ -546,14 +920,28 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
     },
     setTime(next: TimeOfDay) {
       time = next;
+      simMinutes = TIME_PRESETS[next].minutes;
+      timeState = sampleTimeState(simMinutes);
       applyLookAndTime();
+    },
+    setTimeMinutes(minutes: number): TimeOfDayState {
+      timeState = sampleTimeState(minutes);
+      simMinutes = timeState.minutes;
+      time =
+        timeState.phase.id === "night" || timeState.phase.id === "blue-hour"
+          ? "night"
+          : timeState.phase.id === "golden" || timeState.phase.id === "sunset" || timeState.phase.id === "dawn"
+            ? "dusk"
+            : "day";
+      applyLookAndTime();
+      return timeState;
     },
     setLineOpacity(opacity: number) {
       lineOpacity = Math.max(0, Math.min(1, opacity));
       applyLookAndTime();
     },
     getState() {
-      return { look, time, lineOpacity, foregroundRadiusM: FOREGROUND_RADIUS_M };
+      return { look, time, minutes: simMinutes, lineOpacity, foregroundRadiusM: FOREGROUND_RADIUS_M };
     },
     dispose() {
       if (cityMesh) { scene.remove(cityMesh); cityMesh.geometry.dispose(); cityMesh = null; }
@@ -562,6 +950,9 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
       if (designLines) { scene.remove(designLines); designLines.geometry.dispose(); designLines = null; }
       if (envelopeMesh) { scene.remove(envelopeMesh); envelopeMesh.geometry.dispose(); envelopeMesh = null; }
       if (envelopeLines) { scene.remove(envelopeLines); envelopeLines.geometry.dispose(); envelopeLines = null; }
+      scene.remove(sunMesh);
+      sunGeom.dispose();
+      sunMat.dispose();
       cityMat.dispose();
       designMat.dispose();
       envelopeMat.dispose();

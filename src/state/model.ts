@@ -1,6 +1,6 @@
 // Editing state for the plot. Pure: every function returns a new model.
 // The last valid plot is kept, so an invalid edit shows an error but the envelope stays on the last good plot.
-import { lonLatToUtm47N } from "../geometry/projection";
+import { lonLatToUtm47N, utm47NToLonLat } from "../geometry/projection";
 import { validatePlot } from "./validate";
 import type { RoadEdge } from "../envelope/envelope";
 
@@ -47,6 +47,29 @@ export function moveVertex(m: Model, i: number, p: LL): Model {
   return recheck({ ...m, draft });
 }
 
+/** Shift the entire plot by (dxM, dyM) in UTM 47N metres. */
+export function translatePlot(m: Model, dxM: number, dyM: number): Model {
+  if (m.draft.length === 0 || (!Number.isFinite(dxM) || !Number.isFinite(dyM))) return m;
+  const draft = m.draft.map((p) => {
+    const u = lonLatToUtm47N(p);
+    return utm47NToLonLat({ x: u.x + dxM, y: u.y + dyM });
+  });
+  return recheck({ ...m, draft });
+}
+
+/** Scale the entire plot uniformly around its metric centroid by `factor` (> 0). */
+export function scalePlot(m: Model, factor: number): Model {
+  if (m.draft.length < 3 || !Number.isFinite(factor) || factor <= 0) return m;
+  const pts = m.draft.map((p) => lonLatToUtm47N(p));
+  let cx = 0;
+  let cy = 0;
+  for (const p of pts) { cx += p.x; cy += p.y; }
+  cx /= pts.length;
+  cy /= pts.length;
+  const draft = pts.map((p) => utm47NToLonLat({ x: cx + (p.x - cx) * factor, y: cy + (p.y - cy) * factor }));
+  return recheck({ ...m, draft });
+}
+
 export function setMode(m: Model, mode: Mode): Model {
   return { ...m, mode };
 }
@@ -65,7 +88,9 @@ export function setRoadWidth(m: Model, edge: number, widthM: number): Model {
     return { ...m, error: `Road width must be ${ROAD_WIDTH_RANGE_M.min}–${ROAD_WIDTH_RANGE_M.max} m.` };
   }
   if (!m.valid || m.roads[edge] === undefined) return m;
-  return { ...m, roads: { ...m.roads, [edge]: widthM } };
+  // Clear a previous road-width error when the current draft is valid; preserve any active plot-geometry error.
+  const clearErr = m.draft === m.valid.ring;
+  return { ...m, roads: { ...m.roads, [edge]: widthM }, error: clearErr ? null : m.error };
 }
 
 // Roads for the envelope, only on edges of the valid ring.
