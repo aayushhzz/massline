@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import { defineConfig } from "vite";
 
 import { cloudflare } from "@cloudflare/vite-plugin";
@@ -8,5 +9,8 @@ export default defineConfig({
   // Excluding it serves the real dist files, worker included.
   optimizeDeps: { exclude: ["maplibre-gl"] },
 
-  plugins: [cloudflare()]
+  plugins: [cloudflare()],
+
+  // Nested git worktrees under .claude/ hold other sessions' copies of the source and tests; they must not run here.
+  test: { exclude: ["**/node_modules/**", "**/dist/**", "**/.claude/**"] }
 });
