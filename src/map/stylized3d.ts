@@ -11,6 +11,8 @@ import {
 } from "maplibre-gl";
 import type { Feature, FeatureCollection, LineString, Polygon } from "geojson";
 import { buildBTSViaduct3D, type BTSViaduct3D } from "./urbanProps";
+import { createCityTextures, createSkyEnvMap, type CityTextures, type PBRTextureSet } from "./textures";
+import { buildPhotorealCityGeometry, type ArchMaterialBucket } from "./archGeometry";
 import type { LL } from "../state/model";
 import {
   DEFAULT_SIM_MINUTES,
@@ -239,6 +241,81 @@ function mergeLineGeoms(geoms: THREE.BufferGeometry[]): THREE.BufferGeometry | n
   const merged = new THREE.BufferGeometry();
   merged.setAttribute("position", new THREE.BufferAttribute(positions, 3));
   return merged;
+}
+
+interface FogUniforms {
+  uAtmosColor: { value: THREE.Color };
+  uAtmosDensity: { value: number };
+}
+
+/**
+ * Injects physically-inspired Euclidean distance + height-attenuated atmospheric haze
+ * into any MeshStandardMaterial so distant buildings & terrain blend seamlessly into the horizon.
+ */
+function attachAtmosphericHaze(mat: THREE.MeshStandardMaterial, uniforms: FogUniforms, key: string) {
+  mat.customProgramCacheKey = () => `atmos-haze-${key}`;
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uAtmosColor = uniforms.uAtmosColor;
+    shader.uniforms.uAtmosDensity = uniforms.uAtmosDensity;
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        "#include <common>",
+        "#include <common>\nvarying vec3 vAtmosWorldPos;",
+      )
+      .replace(
+        "#include <worldpos_vertex>",
+        "#include <worldpos_vertex>\nvec4 atmosWp = vec4(transformed, 1.0);\n#ifdef USE_INSTANCING\natmosWp = instanceMatrix * atmosWp;\n#endif\nvAtmosWorldPos = (modelMatrix * atmosWp).xyz;",
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        "#include <common>",
+        "#include <common>\nuniform vec3 uAtmosColor;\nuniform float uAtmosDensity;\nvarying vec3 vAtmosWorldPos;",
+      )
+      .replace(
+        "#include <dithering_fragment>",
+        `#include <dithering_fragment>
+        float atmosDist = length(vAtmosWorldPos - cameraPosition);
+        float clearZone = max(240.0, cameraPosition.y * 1.85);
+        float atmosStart = max(0.0, atmosDist - clearZone);
+        float heightAtten = exp(-max(0.0, vAtmosWorldPos.y) * 0.008);
+        float hazeFactor = 1.0 - exp(-pow(atmosStart * uAtmosDensity * (0.65 + 0.35 * heightAtten), 1.35));
+        gl_FragColor.rgb = mix(gl_FragColor.rgb, uAtmosColor, clamp(hazeFactor, 0.0, 0.84));`,
+      );
+  };
+}
+
+function makeArchMat(
+  tex: PBRTextureSet | null,
+  fogUniforms: FogUniforms,
+  opts: {
+    key: string;
+    color?: number;
+    roughness: number;
+    metalness: number;
+    bumpScale: number;
+    vertexColors?: boolean;
+    hasEmissive?: boolean;
+    envMapIntensity?: number;
+  },
+): THREE.MeshStandardMaterial {
+  const mat = new THREE.MeshStandardMaterial({
+    color: opts.color ?? 0xffffff,
+    vertexColors: opts.vertexColors ?? true,
+    roughness: opts.roughness,
+    metalness: opts.metalness,
+    map: tex?.map ?? null,
+    roughnessMap: tex?.roughnessMap ?? null,
+    metalnessMap: tex?.metalnessMap ?? null,
+    bumpMap: tex?.bumpMap ?? null,
+    bumpScale: opts.bumpScale,
+    emissive: opts.hasEmissive ? 0xffffff : 0x000000,
+    emissiveMap: opts.hasEmissive ? (tex?.emissiveMap ?? null) : null,
+    emissiveIntensity: 0,
+    envMapIntensity: opts.envMapIntensity ?? 1.0,
+    side: THREE.FrontSide,
+  });
+  attachAtmosphericHaze(mat, fogUniforms, opts.key);
+  return mat;
 }
 
 export interface ExtrudedBundle {
@@ -710,6 +787,21 @@ export function createStylized3DLayer(
 
   // Materials
   const cityMat = createArchMaterial(false, PAPER_CLAY_CITY);
+  // Photoreal facades (PBR textures from textures.ts) for city buildings; the cinematic shader stays for design and envelope.
+  const photoFog: FogUniforms = { uAtmosColor: { value: new THREE.Color() }, uAtmosDensity: { value: 0 } };
+  const photoTextures: CityTextures | null = createCityTextures();
+  const photoMats: Record<ArchMaterialBucket, THREE.MeshStandardMaterial> = {
+    glass: makeArchMat(photoTextures?.glass ?? null, photoFog, { key: "glass", roughness: 1.0, metalness: 0.9, bumpScale: 0.14, hasEmissive: true, envMapIntensity: 1.55 }),
+    concrete: makeArchMat(photoTextures?.concrete ?? null, photoFog, { key: "concrete", roughness: 1.0, metalness: 0.45, bumpScale: 0.22, hasEmissive: true, envMapIntensity: 0.95 }),
+    masonry: makeArchMat(photoTextures?.masonry ?? null, photoFog, { key: "masonry", roughness: 1.0, metalness: 0.3, bumpScale: 0.24, hasEmissive: true, envMapIntensity: 0.75 }),
+    storefront: makeArchMat(photoTextures?.storefront ?? null, photoFog, { key: "storefront", roughness: 1.0, metalness: 0.65, bumpScale: 0.18, hasEmissive: true, envMapIntensity: 1.25 }),
+    roof: makeArchMat(photoTextures?.roof ?? null, photoFog, { key: "roof", roughness: 0.95, metalness: 0.04, bumpScale: 0.12, envMapIntensity: 0.45 }),
+    mech: makeArchMat(photoTextures?.roof ?? null, photoFog, { key: "mech", roughness: 0.72, metalness: 0.28, bumpScale: 0.08, envMapIntensity: 0.7 }),
+    trim: makeArchMat(photoTextures?.paving ?? null, photoFog, { key: "trim", roughness: 0.88, metalness: 0.05, bumpScale: 0.08, envMapIntensity: 0.5 }),
+  };
+  const photoGroup = new THREE.Group();
+  scene.add(photoGroup);
+  let photoEnvSet = false;
   // Real-context extras (OSM water + elevated BTS viaduct) from urbanProps; rebuilt on every city update.
   const extraViaductMat = new THREE.MeshStandardMaterial({ color: 0xc9c4b9, roughness: 0.88, metalness: 0.06 });
   let extraObjects: THREE.Object3D[] = [];
@@ -822,6 +914,13 @@ export function createStylized3DLayer(
 
     syncShaderUniforms(cityMat, lp, s);
     syncShaderUniforms(designMat, lp, s);
+    photoFog.uAtmosColor.value.setRGB(s.fogColor.r, s.fogColor.g, s.fogColor.b);
+    photoFog.uAtmosDensity.value = s.fogDensity;
+    // One sky environment for the photoreal reflections (day); cheap to build once per renderer.
+    if (renderer && !photoEnvSet) {
+      scene.environment = createSkyEnvMap(renderer, "day");
+      photoEnvSet = true;
+    }
 
     envelopeMat.uniforms.uSkyHorizon.value.setRGB(s.skyHorizon.r, s.skyHorizon.g, s.skyHorizon.b);
 
@@ -957,12 +1056,25 @@ export function createStylized3DLayer(
       const small: Feature[] = [];
       for (const f of fc.features) (((f.properties?.top as number) ?? 0) >= FAR_MIN_HEIGHT_M ? big : small).push(f);
       const opts = { defaultColor: "#e4d8c4", focusLL, foregroundRadiusM: FOREGROUND_RADIUS_M, edgeThresholdDeg: 20 };
+      // Photoreal PBR facades replace the flat shader meshes; the edge lines from the bundles stay.
       const bigBundle = buildExtrudedBundle({ type: "FeatureCollection", features: big }, origin, opts);
       const smallBundle = buildExtrudedBundle({ type: "FeatureCollection", features: small }, origin, opts);
-      [cityMesh, cityLines] = replacePair(cityMesh, cityLines, bigBundle, cityMat, cityLineMat, 1);
-      [citySmallMesh, citySmallLines] = replacePair(citySmallMesh, citySmallLines, smallBundle, cityMat, cityLineMat, 1);
-      if (cityMesh) cityMesh.castShadow = true;
-      if (citySmallMesh) citySmallMesh.castShadow = true;
+      bigBundle.meshGeom?.dispose();
+      smallBundle.meshGeom?.dispose();
+      [cityMesh, cityLines] = replacePair(cityMesh, cityLines, { ...bigBundle, meshGeom: null }, cityMat, cityLineMat, 1);
+      [citySmallMesh, citySmallLines] = replacePair(citySmallMesh, citySmallLines, { ...smallBundle, meshGeom: null }, cityMat, cityLineMat, 1);
+      for (const child of photoGroup.children as THREE.Mesh[]) child.geometry.dispose();
+      photoGroup.clear();
+      const photo = buildPhotorealCityGeometry(fc, origin, lonLatToLocalEN(focusLL, origin), FOREGROUND_RADIUS_M);
+      for (const bucket of Object.keys(photo.buckets) as ArchMaterialBucket[]) {
+        const geom = photo.buckets[bucket];
+        if (!geom) continue;
+        const mesh = new THREE.Mesh(geom, photoMats[bucket]);
+        mesh.castShadow = bucket !== "trim";
+        mesh.receiveShadow = true;
+        mesh.frustumCulled = false;
+        photoGroup.add(mesh);
+      }
     },
     setCityExtras(extras: { elevatedRails?: FeatureCollection<LineString> }) {
       for (const o of extraObjects) scene.remove(o);
@@ -1031,6 +1143,11 @@ export function createStylized3DLayer(
       sunGeom.dispose();
       sunMat.dispose();
       cityMat.dispose();
+      for (const child of photoGroup.children as THREE.Mesh[]) child.geometry.dispose();
+      photoGroup.clear();
+      scene.remove(photoGroup);
+      for (const m of Object.values(photoMats)) m.dispose();
+      photoTextures?.dispose();
       for (const o of extraObjects) scene.remove(o);
       extraViaductMat.dispose();
       if (shadowGround) { scene.remove(shadowGround); shadowGround.geometry.dispose(); (shadowGround.material as THREE.Material).dispose(); }
