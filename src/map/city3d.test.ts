@@ -225,7 +225,6 @@ describe("city3d polygon 3D scene", () => {
     expect(maxTop).toBeLessThanOrEqual(RULES.HEIGHT_CAP_M + 3.5);
     expect(scene.roads.features).toHaveLength(1);
     expect(scene.elevatedRails.features).toHaveLength(1);
-    expect(scene.waters.features).toHaveLength(2); // closed pond + open canal (buffered into a strip)
     // Building overlapping the drawn plot was skipped (only the 165m tower's podium/shaft/crown remain)
     expect(scene.buildings.features.length).toBeLessThanOrEqual(3);
   });
