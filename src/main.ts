@@ -34,7 +34,7 @@ const RULE_LABEL: Record<RuleId, string> = {
   SIDE_REAR_SETBACK: "Side and rear setback",
 };
 import { lonLatToUtm47N, utm47NToLonLat } from "./geometry/projection";
-import { initModel, addVertex, moveVertex, translatePlot, scalePlot, toggleRoad, setRoadWidth, roadsFor, setMode, DEFAULT_ROAD_WIDTH_M, ROAD_WIDTH_RANGE_M, type LL, type Model } from "./state/model";
+import { initModel, addVertex, moveVertex, translatePlot, scalePlot, toggleRoad, setRoadWidth, roadsFor, setMode, ROAD_WIDTH_RANGE_M, type LL, type Model } from "./state/model";
 import { bboxAround, bboxKey, loadFallbackSite, loadSite, toGeoJSON, type BBox, type SiteData } from "./site/overpass";
 import { nearestRoad } from "./site/match";
 
@@ -53,12 +53,15 @@ let siteBox: BBox | null = null;
 let siteStatus = "Offline fallback ready";
 let dragIndex: number | null = null;
 let draggingPlot = false;
+let didMoveDuringDrag = false;
 let plotDragLastUtm: { x: number; y: number } | null = null;
 let suppressClick = false;
-let prefillSource: Record<number, string> = {};
 let mapReady = false;
 let guideDismissed = false;
 let guideManualOpen = false;
+let rulesOpen: boolean | null = null;
+let lastRulesRenderedOpen = true;
+const checklistOpen: Record<"A" | "B", boolean> = { A: false, B: false };
 
 const $ = (id: string) => document.getElementById(id)!;
 const fmt = (n: number, d = 0) => n.toLocaleString("en", { maximumFractionDigits: d, minimumFractionDigits: d });
@@ -206,7 +209,7 @@ function startTimeLoop() {
   function tick(now: number) {
     const dtSec = Math.min(0.25, Math.max(0, (now - lastTs) / 1000));
     lastTs = now;
-    if (simPlaying && dtSec > 0) {
+    if (simPlaying && !isScrubbingTime && dtSec > 0) {
       applySimTime(simMinutes + dtSec * BASE_SIM_MIN_PER_SEC * SPEED_STEPS[simSpeedIdx], false);
     }
     requestAnimationFrame(tick);
@@ -214,7 +217,6 @@ function startTimeLoop() {
   requestAnimationFrame(tick);
 }
 
-const INITIAL_TIME_STATE = sampleTimeState(DEFAULT_SIM_MINUTES);
 const map = new MaplibreMap({
   container: "map",
   style: createBangkokMapStyle(IS_TEST),
@@ -266,9 +268,8 @@ function setCameraView(view: CameraViewId, duration = 1200, target: LL = plotCen
 
 // Smooth slow 360-degree circular orbit around the whole building (16 deg/s ≈ 22.5 s per circle).
 function playBuildingTour(target: LL = plotCenter()) {
-  if (activeCamView === "tour" && tourRaf !== null) {
+  if (activeCamView === "tour") {
     cancelTour();
-    updateCamBar("front");
     return;
   }
   cancelTour();
@@ -425,11 +426,16 @@ function renderCityContext() {
   stylized3D.setCityExtras({ elevatedRails: scene.elevatedRails });
 }
 
+function isVisualGuideShown(): boolean {
+  return guideManualOpen || (!IS_TEST && !guideDismissed && !model.valid);
+}
+
 function syncVisualGuide() {
   const el = document.getElementById("visual-guide");
-  if (!el) return;
-  const shouldShow = guideManualOpen || (!IS_TEST && !guideDismissed && !model.valid);
-  el.classList.toggle("hidden", !shouldShow);
+  const shouldShow = isVisualGuideShown();
+  if (el) el.classList.toggle("hidden", !shouldShow);
+  const toggleBtn = document.getElementById("vg-toggle");
+  if (toggleBtn) toggleBtn.classList.toggle("on", shouldShow);
 }
 
 function centerHandleFC(ring: LL[] | undefined): FeatureCollection<Point> {
@@ -482,7 +488,7 @@ function ensureSite(ring: LL[]) {
   siteBox = box;
   const key = bboxKey(box);
   siteStatus = "Loading site context (OSM)…";
-  loadSite(box)
+  loadSite(box, { fetch, storage: typeof localStorage !== "undefined" ? localStorage : null })
     .then((res) => {
       if (!siteBox || bboxKey(siteBox) !== key) return; // a newer box replaced this one
       site = res.data;
@@ -492,9 +498,10 @@ function ensureSite(ring: LL[]) {
       renderPanel();
     })
     .catch((err: Error) => {
-      site = null;
-      siteStatus = err.message;
-      renderCityContext();
+      if (!site) {
+        siteStatus = err.message;
+        renderCityContext();
+      }
       renderPanel();
     });
 }
@@ -551,7 +558,7 @@ const designHtml = (d: Design) => `
       <span class="verdict">${d.pass ? "PASS" : "FAIL"}</span>
     </div>
     <div class="design-metrics">${d.floors.length}F · ${fmt(d.heightM, 1)}m · ${fmt(d.gfaM2)} m² · FAR ${d.farUsed.toFixed(2)}</div>
-    <details>
+    <details data-details="design-${d.id}" ${checklistOpen[d.id] ? "open" : ""}>
       <summary><span>Checklist (${d.checklist.filter((c) => c.pass === true).length}/${d.checklist.filter((c) => c.pass !== null).length})</span><span>▾</span></summary>
       <ul class="checks">${d.checklist
         .map((c) => `<li class="${c.pass === null ? "skip" : c.pass ? "ok" : "bad"}"><strong>${c.rule}</strong> · ${c.pass === null ? "rule off" : c.pass ? "pass" : "FAIL"} (${c.actual})</li>`)
@@ -581,6 +588,14 @@ function ruleRow(r: RuleId): string {
 
 function renderPanel() {
   const panel = $("panel");
+  // Snapshot live <details> open states synchronously before innerHTML replaces them (avoids async toggle race).
+  const prevRules = panel.querySelector<HTMLDetailsElement>('details[data-details="rules"]');
+  if (prevRules && prevRules.open !== lastRulesRenderedOpen) rulesOpen = prevRules.open;
+  const prevA = panel.querySelector<HTMLDetailsElement>('details[data-details="design-A"]');
+  if (prevA) checklistOpen.A = prevA.open;
+  const prevB = panel.querySelector<HTMLDetailsElement>('details[data-details="design-B"]');
+  if (prevB) checklistOpen.B = prevB.open;
+
   const activeEl = document.activeElement as HTMLInputElement | null;
   const activeEdge = activeEl?.dataset?.edge;
   const activeSelStart = activeEl && activeEdge !== undefined ? activeEl.selectionStart : null;
@@ -666,7 +681,7 @@ function renderPanel() {
         <option value="office"${buildingType === "office" ? " selected" : ""}>Office</option>
       </select>
       <div class="setback-pill">Ground side setback (${buildingType}) = ${fmt(sideSetbackAt(0, buildingType, RULES), 1)} m</div>
-      <details ${v ? "" : "open"}>
+      <details data-details="rules" ${(lastRulesRenderedOpen = rulesOpen ?? !v) ? "open" : ""}>
         <summary><span>Toggle rules (${RULE_IDS.length - disabledRules.size}/${RULE_IDS.length})</span><span>▾</span></summary>
         ${RULE_IDS.map((r) => ruleRow(r)).join("")}
       </details>
@@ -739,7 +754,6 @@ function renderPanel() {
     map.dragPan.enable();
     showDesign = "A";
     model = initModel();
-    prefillSource = {};
     render();
   };
   panel.querySelectorAll<HTMLInputElement>("input[data-edge]").forEach((input) => {
@@ -747,18 +761,14 @@ function renderPanel() {
       const idx = Number(input.dataset.edge);
       const w = Number(input.value);
       if (!Number.isFinite(w) || w < ROAD_WIDTH_RANGE_M.min || w > ROAD_WIDTH_RANGE_M.max) return;
-      const next = setRoadWidth(model, idx, w);
-      prefillSource[idx] = "entered by you";
-      model = next;
+      model = setRoadWidth(model, idx, w);
       render();
     };
     input.oninput = applyWidth;
     input.onchange = () => {
       const idx = Number(input.dataset.edge);
       const w = Number(input.value);
-      const next = setRoadWidth(model, idx, w);
-      prefillSource[idx] = "entered by you";
-      model = next;
+      model = setRoadWidth(model, idx, w);
       render();
     };
   });
@@ -802,9 +812,8 @@ function loadExample() {
   model = initModel();
   for (const p of ringToLL(corners)) model = addVertex(model, p);
   model = toggleRoad(model, 0);
-  prefillSource = {};
-  render();
   prefillFromOsm(0);
+  render();
   playAerialFlyIn(CENTER);
 }
 
@@ -817,9 +826,6 @@ function prefillFromOsm(edge: number) {
   const hit = nearestRoad(site.roads, midpoint(a, b));
   if (hit && hit.widthM != null && hit.widthM >= ROAD_WIDTH_RANGE_M.min && hit.widthM <= ROAD_WIDTH_RANGE_M.max) {
     model = setRoadWidth(model, edge, hit.widthM);
-    prefillSource[edge] = hit.widthSource === "tag" ? `from OSM${hit.name ? ` (${hit.name})` : ""}` : "from OSM lanes × 3.5 m";
-  } else if (hit) {
-    prefillSource[edge] = `OSM road matched, width unknown (default ${DEFAULT_ROAD_WIDTH_M} m, assumed)`;
   }
 }
 
@@ -1078,8 +1084,13 @@ map.on("load", () => {
   const vgToggle = document.getElementById("vg-toggle");
   if (vgToggle) {
     vgToggle.onclick = () => {
-      guideManualOpen = !guideManualOpen;
-      if (guideManualOpen) guideDismissed = false;
+      if (isVisualGuideShown()) {
+        guideManualOpen = false;
+        guideDismissed = true;
+      } else {
+        guideManualOpen = true;
+        guideDismissed = false;
+      }
       syncVisualGuide();
     };
   }
@@ -1092,7 +1103,13 @@ map.on("load", () => {
       else if (v && v in CAMERA_VIEWS) setCameraView(v as CameraViewId);
     };
   });
-  map.on("dragstart", () => cancelTour());
+  const onUserCameraMove = (e: { originalEvent?: Event }) => {
+    if (!e.originalEvent) return;
+    cancelTour();
+    if (activeCamView !== null) updateCamBar(null);
+  };
+  map.on("dragstart", onUserCameraMove);
+  map.on("rotatestart", onUserCameraMove);
   map.on("wheel", () => cancelTour());
   // Test hook for the A8 browser test: read-only access to the map and the model.
   (window as unknown as { __test: unknown }).__test = {
@@ -1119,7 +1136,6 @@ map.on("click", (e) => {
     const wasOn = model.roads[idx] !== undefined;
     model = toggleRoad(model, idx);
     if (!wasOn && model.roads[idx] !== undefined) {
-      prefillSource[idx] = "default (assumed)";
       prefillFromOsm(idx);
     }
     render();
@@ -1139,6 +1155,7 @@ map.on("mousedown", "plot-points", (e: MapMouseEvent & { features?: { properties
   e.preventDefault();
   dragIndex = Number(e.features?.[0]?.properties?.i);
   draggingPlot = false;
+  didMoveDuringDrag = false;
   map.dragPan.disable();
   map.getCanvas().style.cursor = "grabbing";
 });
@@ -1153,6 +1170,7 @@ const startPlotDrag = (e: MapMouseEvent) => {
   }
   e.preventDefault();
   draggingPlot = true;
+  didMoveDuringDrag = false;
   plotDragLastUtm = lonLatToUtm47N({ lon: e.lngLat.lng, lat: e.lngLat.lat });
   map.dragPan.disable();
   map.getCanvas().style.cursor = "grabbing";
@@ -1162,9 +1180,8 @@ map.on("mousedown", "plot-fill", startPlotDrag);
 
 map.on("mousemove", (e) => {
   if (dragIndex !== null) {
-    const prev = model.valid?.ring.length ?? 0;
+    didMoveDuringDrag = true;
     model = moveVertex(model, dragIndex, { lon: e.lngLat.lng, lat: e.lngLat.lat });
-    if ((model.valid?.ring.length ?? 0) !== prev) prefillSource = {};
     render();
     return;
   }
@@ -1173,6 +1190,7 @@ map.on("mousemove", (e) => {
     const dx = cur.x - plotDragLastUtm.x;
     const dy = cur.y - plotDragLastUtm.y;
     if (Math.abs(dx) > 0.05 || Math.abs(dy) > 0.05) {
+      didMoveDuringDrag = true;
       plotDragLastUtm = cur;
       model = translatePlot(model, dx, dy);
       render();
@@ -1181,10 +1199,15 @@ map.on("mousemove", (e) => {
 });
 const endPlotOrVertexDrag = () => {
   if (dragIndex === null && !draggingPlot) return;
+  const shouldSuppress = dragIndex !== null || didMoveDuringDrag;
   dragIndex = null;
   draggingPlot = false;
+  didMoveDuringDrag = false;
   plotDragLastUtm = null;
-  suppressClick = true;
+  if (shouldSuppress) {
+    suppressClick = true;
+    window.setTimeout(() => { suppressClick = false; }, 0);
+  }
   map.dragPan.enable();
   map.getCanvas().style.cursor = "";
   renderCityContext();

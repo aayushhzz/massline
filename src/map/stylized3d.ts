@@ -942,6 +942,7 @@ export function createStylized3DLayer(
     envelopeLineMat.opacity = showLines ? Math.min(0.95, lineOpacity + 0.45) : 0.65;
 
     if (cityLines) cityLines.visible = showLines;
+    if (citySmallLines) citySmallLines.visible = showLines;
     if (designLines) designLines.visible = showLines;
 
     mapRef?.triggerRepaint();
@@ -1077,7 +1078,12 @@ export function createStylized3DLayer(
       }
     },
     setCityExtras(extras: { elevatedRails?: FeatureCollection<LineString> }) {
-      for (const o of extraObjects) scene.remove(o);
+      for (const o of extraObjects) {
+        o.traverse((child) => {
+          if (child instanceof THREE.Mesh || child instanceof THREE.LineSegments) child.geometry.dispose();
+        });
+        scene.remove(o);
+      }
       extraObjects = [];
       if (extras.elevatedRails && extras.elevatedRails.features.length > 0) {
         const viaduct: BTSViaduct3D = buildBTSViaduct3D(extras.elevatedRails, origin, extraViaductMat);

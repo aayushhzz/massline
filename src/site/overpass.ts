@@ -262,16 +262,26 @@ function callFetch(f: typeof fetch, input: string, init?: RequestInit): Promise<
 export type Storage = Pick<globalThis.Storage, "getItem" | "setItem">;
 const memory = new Map<string, SiteData>();
 
+// Parse a fallback GeoJSON response, rejecting HTML (Vite dev server returns index.html for missing files).
+async function parseFallbackResponse(res: Response): Promise<SiteData | null> {
+  const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+  if (!res.ok || ct.includes("html")) return null;
+  try {
+    const gj = (await res.json()) as { features?: unknown };
+    if (!gj || !Array.isArray(gj.features)) return null;
+    return fromGeoJSON(gj);
+  } catch {
+    return null;
+  }
+}
+
 // Load the pre-baked real Bangkok OSM fallback directly (fast local fetch, no network wait).
 export async function loadFallbackSite(
   deps: { fetch: typeof fetch; fallbackUrl?: string } = { fetch },
 ): Promise<SiteData | null> {
   try {
     const res = await callFetch(deps.fetch, deps.fallbackUrl ?? FALLBACK_URL);
-    const ct = res.headers.get("content-type") ?? "";
-    const isJson = ct.includes("json") || ct.includes("geo+json");
-    if (!res.ok || !isJson) return null;
-    return fromGeoJSON(await res.json());
+    return await parseFallbackResponse(res);
   } catch {
     return null;
   }
@@ -330,8 +340,8 @@ export async function loadSite(
   } catch {
     throw new Error(noFallback);
   }
-  // The dev server answers a missing file with index.html (200), so check the type before parsing.
-  const isJson = (res.headers.get("content-type") ?? "").includes("json") || (res.headers.get("content-type") ?? "").includes("geo+json");
-  if (!res.ok || !isJson) throw new Error(noFallback);
-  return { data: fromGeoJSON(await res.json()), source: "fallback" };
+  // The dev server answers a missing file with index.html (200), so reject HTML and validate GeoJSON.
+  const fallbackData = await parseFallbackResponse(res);
+  if (!fallbackData) throw new Error(noFallback);
+  return { data: fallbackData, source: "fallback" };
 }
