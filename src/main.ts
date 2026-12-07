@@ -631,6 +631,7 @@ function ensureTiles() {
   updateSiteStatus();
   pumpLoads();
   renderCityContext();
+  renderPanel();
 }
 
 // ---------- the single update path: every input change runs this ----------
