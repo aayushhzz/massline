@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseOverpass, toGeoJSON, fromGeoJSON, bboxAround, overpassQuery, loadSite, OSM_LEVEL_HEIGHT_M } from "./overpass";
+import { parseOverpass, toGeoJSON, fromGeoJSON, bboxAround, overpassQuery, loadSite, OSM_LEVEL_HEIGHT_M, tileGrid, tileOf, tileBox, clipToBox, type Building, type SiteData } from "./overpass";
 
 // Hand-written fixture in Overpass `out geom` shape. It is NOT real OSM data.
 const fixture = {
@@ -190,5 +190,30 @@ describe("loadSite: cache and fallback", () => {
       throw new TypeError("offline");
     }) as unknown as typeof fetch;
     await expect(loadSite(bboxAround([{ lon: 100.7, lat: 13.5 }, { lon: 100.701, lat: 13.501 }]), { fetch: fetchFn, storage: null })).rejects.toThrow(/no offline fallback|offline/);
+  });
+});
+
+describe("tile grid: each element belongs to exactly one tile", () => {
+  const g = tileGrid({ lon: 100.5, lat: 13.7 });
+  it("tileOf and tileBox agree", () => {
+    const p = { lon: 100.5123, lat: 13.7045 };
+    const box = tileBox(g, tileOf(g, p));
+    expect(p.lon).toBeGreaterThanOrEqual(box.west);
+    expect(p.lon).toBeLessThan(box.east);
+    expect(p.lat).toBeGreaterThanOrEqual(box.south);
+    expect(p.lat).toBeLessThan(box.north);
+  });
+  it("a building straddling a tile edge is kept by one tile only", () => {
+    const edge = tileBox(g, { i: 1, j: 0 }).west;
+    const straddle: Building = {
+      kind: "building",
+      coords: [{ lon: edge - 0.0001, lat: 13.7001 }, { lon: edge + 0.0001, lat: 13.7001 }, { lon: edge + 0.0001, lat: 13.7002 }, { lon: edge - 0.0001, lat: 13.7002 }],
+      heightM: 20,
+      heightSource: "tag",
+    };
+    const data: SiteData = { buildings: [straddle], roads: [] };
+    const left = clipToBox(data, tileBox(g, { i: 0, j: 0 }));
+    const right = clipToBox(data, tileBox(g, { i: 1, j: 0 }));
+    expect(left.buildings.length + right.buildings.length).toBe(1);
   });
 });

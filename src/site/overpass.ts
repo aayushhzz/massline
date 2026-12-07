@@ -49,6 +49,48 @@ export function bboxAround(ring: LL[], marginM = 150): BBox {
   return { south: south - dLat, north: north + dLat, west: west - dLon, east: east + dLon };
 }
 
+// Fixed tile grid in metres from an origin. A tile's box and key never depend on the view, so caches can key on them.
+// shortcut: fixed tile size; smaller tiles mean more Overpass queries, larger ones mean bigger responses.
+export const TILE_M = 400;
+export type TileGrid = { origin: LL; dLat: number; dLon: number };
+export type TileId = { i: number; j: number };
+
+export function tileGrid(origin: LL, tileM = TILE_M): TileGrid {
+  return { origin, dLat: tileM / 110_574, dLon: tileM / (111_320 * Math.cos((origin.lat * Math.PI) / 180)) };
+}
+
+export function tileOf(g: TileGrid, p: LL): TileId {
+  return { i: Math.floor((p.lon - g.origin.lon) / g.dLon), j: Math.floor((p.lat - g.origin.lat) / g.dLat) };
+}
+
+export function tileBox(g: TileGrid, t: TileId): BBox {
+  const south = g.origin.lat + t.j * g.dLat;
+  const west = g.origin.lon + t.i * g.dLon;
+  return { south, north: south + g.dLat, west, east: west + g.dLon };
+}
+
+export const tileKey = (t: TileId) => `${t.i},${t.j}`;
+
+// Keep only the elements whose centre point lies in the box (half-open). Each element then belongs to one tile,
+// so neighbouring tiles never duplicate a building, road or tree. Works for every source, including the offline fallback.
+export function clipToBox(data: SiteData, b: BBox): SiteData {
+  const inBox = (c: LL) => c.lat >= b.south && c.lat < b.north && c.lon >= b.west && c.lon < b.east;
+  const centre = (coords: LL[]): LL => {
+    let lon = 0, lat = 0;
+    for (const p of coords) { lon += p.lon; lat += p.lat; }
+    return { lon: lon / coords.length, lat: lat / coords.length };
+  };
+  const keep = <T extends { coords: LL[] }>(xs: T[] | undefined): T[] => (xs ?? []).filter((x) => x.coords.length > 0 && inBox(centre(x.coords)));
+  return {
+    buildings: keep(data.buildings),
+    roads: keep(data.roads),
+    greens: keep(data.greens),
+    waters: keep(data.waters),
+    elevatedRails: keep(data.elevatedRails),
+    trees: (data.trees ?? []).filter((t) => inBox(t.coord)),
+  };
+}
+
 export function bboxKey(b: BBox): string {
   // Round to about 1 m so that small drags reuse the cache.
   const r = (v: number) => v.toFixed(5);
