@@ -96,6 +96,8 @@ let clockUse12h = false;
 let isScrubbingTime = false;
 let timeLoopStarted = false;
 let lastMapPaintUpdateMs = -Infinity;
+let lastBasemapPalette: string | null = null;
+let lastSkyUpdateMs = -Infinity;
 
 const PHASE_ICON: Record<TimeOfDayState["phase"]["icon"], string> = {
   sunrise: "🌅",
@@ -183,11 +185,20 @@ function applySimTime(nextMinutes: number, forceMapPaint = false) {
   const now = performance.now();
   if (forceMapPaint || now - lastMapPaintUpdateMs >= 120) {
     lastMapPaintUpdateMs = now;
-    applyBasemapTime(map, basemapTimeOf(state));
+    const palette = basemapTimeOf(state);
+    // The basemap restyle re-evaluates paint for every building tile, so run it only when the palette changes.
+    if (forceMapPaint || palette !== lastBasemapPalette) {
+      lastBasemapPalette = palette;
+      applyBasemapTime(map, palette);
+    }
     map.setPaintProperty("site-roads", "line-color", state.roadColorHex);
     map.setPaintProperty("site-roads-casing", "line-color", state.sidewalkColorHex);
-    map.setSky(state.mapSky);
-    map.setLight({ anchor: "map", ...state.mapLight });
+    // Sky and light change slowly; updating them once a second is visually identical and cheaper.
+    if (forceMapPaint || now - lastSkyUpdateMs >= 1000) {
+      lastSkyUpdateMs = now;
+      map.setSky(state.mapSky);
+      map.setLight({ anchor: "map", ...state.mapLight });
+    }
   }
 }
 
@@ -319,13 +330,17 @@ function playAerialFlyIn(target: LL = plotCenter()) {
 }
 
 // Live animated 3D city traffic loop (throttled ~16fps for smooth motion + low CPU).
+const TRAFFIC_MIN_ZOOM = 16; // shortcut: below this, vehicles are sub-pixel; revisit if the zoom range changes
+const TRAFFIC_INTERVAL_MS = 250; // shortcut: 4 Hz looks smooth enough for slow vehicles; raise for smoother motion
+
 function startTrafficLoop() {
   if (trafficStarted || IS_TEST) return;
   trafficStarted = true;
   const t0 = performance.now();
   let lastUpdate = 0;
   function tick(now: number) {
-    if (mapReady && trafficAgents.length > 0 && now - lastUpdate >= 60) {
+    // Traffic is sub-pixel when zoomed out, so only animate it at street zoom and at a relaxed rate.
+    if (mapReady && trafficAgents.length > 0 && map.getZoom() >= TRAFFIC_MIN_ZOOM && now - lastUpdate >= TRAFFIC_INTERVAL_MS) {
       lastUpdate = now;
       setData("site-vehicles", buildTrafficFC(trafficAgents, (now - t0) / 1000));
     }
@@ -370,7 +385,28 @@ function envelopeFC(e: EnvelopeResult): FeatureCollection {
 
 // Render the polygon 3D city surroundings (OSM when available, procedural city fallback otherwise),
 // following the same active Bangkok Zone ย.9 rules as the subject building.
+// Inputs that determine the surrounding city. Rebuilding is skipped while these are unchanged.
+let cityKey = "";
+function cityInputKey(): string {
+  const ring = model.valid?.ring;
+  const plot = ring ? ring.map((p) => `${p.lon.toFixed(6)},${p.lat.toFixed(6)}`).join(";") : "none";
+  return [siteObjectId(site), plot, buildingType, [...disabledRules].sort().join(","), show3DWater].join("|");
+}
+const siteIds = new WeakMap<object, number>();
+let nextSiteId = 1;
+function siteObjectId(d: SiteData | null): string {
+  if (!d) return "none";
+  let id = siteIds.get(d);
+  if (id === undefined) { id = nextSiteId++; siteIds.set(d, id); }
+  return String(id);
+}
+
 function renderCityContext() {
+  // Defer the expensive city rebuild while dragging; endPlotOrVertexDrag rebuilds once on release.
+  if (dragIndex !== null || draggingPlot) return;
+  const key = cityInputKey();
+  if (key === cityKey) return;
+  cityKey = key;
   const scene = buildCityScene({ site, plotRing: model.valid?.ring ?? null, center: CENTER, buildingType, disabledRules, preserveRealContext: true });
   trafficAgents = scene.traffic;
   setData("site-grass", scene.grass);
@@ -1178,6 +1214,7 @@ const endPlotOrVertexDrag = () => {
   suppressClick = true;
   map.dragPan.enable();
   map.getCanvas().style.cursor = "";
+  renderCityContext();
 };
 map.on("mouseup", endPlotOrVertexDrag);
 window.addEventListener("mouseup", endPlotOrVertexDrag);
