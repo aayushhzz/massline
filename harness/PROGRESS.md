@@ -57,3 +57,4 @@ One line per entry. Update after every unit. Write here before acting on any dec
 - unit p1: VERIFIED_RULES from sources/rules.md (FAR 7, open space 4.5% of GFA, S01–S03 side setbacks by wall height). A1 test reads rules.md (6 tests). Envelope and designs rebuilt on RULES. Hand numbers updated (10 envelope floors, GFA 5264.4; design A 2287.656, design B 3824.8). Typecheck and 97 tests green.
 - Findings: FAR 7 does not bind on the test plot; the height cap does not bind either (footprint runs out first). Both shown as findings in tests.
 - Open: F01–F05 and K01 are VERIFIED in rules.md but kept ASSUMED per instruction. A8 browser check not done. Permeable 50% not modelled.
+- unit deploy-verify: live URL https://massline.aayushacc5.workers.dev/ (Cloudflare Worker massline, deploy run 47763191513 success on dbf54f2); checked 2026-12-07T06:38:16Z UTC; HTTP 200, text/html, no redirect; logged out: yes (no sign-in or access gate in page; JS asset paths not verified)
