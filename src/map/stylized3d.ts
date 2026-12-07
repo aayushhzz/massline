@@ -11,8 +11,8 @@ import {
 } from "maplibre-gl";
 import type { Feature, FeatureCollection, LineString, Polygon } from "geojson";
 import { buildBTSViaduct3D, type BTSViaduct3D } from "./urbanProps";
-import { createCityTextures, createSkyEnvMap, type CityTextures, type PBRTextureSet } from "./textures";
-import { buildPhotorealCityGeometry, type ArchMaterialBucket } from "./archGeometry";
+import { createFacadeTextures, createSkyEnvMap, type FacadeTextures, type PBRTextureSet } from "./textures";
+import { buildPhotorealCityLOD, type ArchMaterialBucket } from "./archGeometry";
 import type { LL } from "../state/model";
 import {
   DEFAULT_SIM_MINUTES,
@@ -716,13 +716,13 @@ void main() {
 
 export interface Stylized3DController {
   layer: CustomLayerInterface;
-  setCityBuildings(fc: FeatureCollection, focusLL: LL): void;
+  setCityBuildings(fc: FeatureCollection, focusLL: LL, cacheKey?: string): void;
   setCityExtras(extras: { elevatedRails?: FeatureCollection<LineString> }): void;
   setDesign(fc: FeatureCollection): void;
   setEnvelope(fc: FeatureCollection): void;
   setLook(look: LookMode): void;
   setTime(time: TimeOfDay): void;
-  setTimeMinutes(minutes: number): TimeOfDayState;
+  setTimeMinutes(minutes: number, repaint?: boolean): TimeOfDayState;
   setLineOpacity(opacity: number): void;
   getState(): { look: LookMode; time: TimeOfDay; minutes: number; lineOpacity: number; foregroundRadiusM: number };
   dispose(): void;
@@ -732,7 +732,7 @@ const PAPER_CLAY_CITY = 0xf1eee6;
 const PAPER_CLAY_DESIGN = 0xffffff;
 const ENVELOPE_COLOR = 0x3b82c4;
 const ENVELOPE_LINE_COLOR = 0x4ca2eb;
-const FOREGROUND_RADIUS_M = 1200;
+const FOREGROUND_RADIUS_M = 600;
 // Density: at aerial zoom only buildings at least this tall are drawn (big buildings keep the skyline).
 const FAR_MIN_HEIGHT_M = 15;
 // Zoom at which the smaller buildings appear. Toggled visibility, so no rebuild when crossing it.
@@ -795,7 +795,7 @@ export function createStylized3DLayer(
     uAtmosDensity: { value: 0 },
     uCamPos: { value: new THREE.Vector3(0, 180, 240) },
   };
-  const photoTextures: CityTextures | null = createCityTextures();
+  const photoTextures: FacadeTextures | null = createFacadeTextures();
   const photoMats: Record<ArchMaterialBucket, THREE.MeshStandardMaterial> = {
     glass: makeArchMat(photoTextures?.glass ?? null, photoFog, { key: "glass", roughness: 1.0, metalness: 0.9, bumpScale: 0.14, hasEmissive: true, envMapIntensity: 1.55 }),
     concrete: makeArchMat(photoTextures?.concrete ?? null, photoFog, { key: "concrete", roughness: 1.0, metalness: 0.45, bumpScale: 0.22, hasEmissive: true, envMapIntensity: 0.95 }),
@@ -808,10 +808,12 @@ export function createStylized3DLayer(
   const photoGroup = new THREE.Group();
   scene.add(photoGroup);
   let photoEnvSet = false;
-  // Real-context extras (OSM water + elevated BTS viaduct) from urbanProps; rebuilt on every city update.
+  // Real-context extras (elevated BTS viaduct) from urbanProps; cached by rail signature and properly disposed.
   const extraViaductMat = new THREE.MeshStandardMaterial({ color: 0xc9c4b9, roughness: 0.88, metalness: 0.06 });
-  let extraObjects: THREE.Object3D[] = [];
+  let activeViaduct: BTSViaduct3D | null = null;
+  let lastRailsSig = "";
   const designMat = createArchMaterial(true, PAPER_CLAY_DESIGN);
+  designMat.side = THREE.FrontSide;
   const envelopeMat = new THREE.ShaderMaterial({
     vertexShader: ENV_VERT,
     fragmentShader: ENV_FRAG,
@@ -871,28 +873,59 @@ export function createStylized3DLayer(
     scene.add(shadowGround);
   }
 
-  // Groups
-  let cityMesh: THREE.Mesh | null = null;
-  let cityLines: THREE.LineSegments | null = null;
-  // Shorter buildings: drawn only at street zoom (see DETAIL_ZOOM); toggled, never rebuilt on zoom.
-  let citySmallMesh: THREE.Mesh | null = null;
-  let citySmallLines: THREE.LineSegments | null = null;
-  let designMesh: THREE.Mesh | null = null;
-  let designLines: THREE.LineSegments | null = null;
-  let envelopeMesh: THREE.Mesh | null = null;
-  let envelopeLines: THREE.LineSegments | null = null;
+  // Groups & in-memory GPU geometry caches (LRU) so panning/toggling never re-extrudes or re-uploads seen geometry.
+  interface CachedCityEntry {
+    bigGroup: THREE.Group;
+    smallGroup: THREE.Group;
+    bigLines: THREE.LineSegments | null;
+    smallLines: THREE.LineSegments | null;
+    dispose(): void;
+  }
+  const CITY_CACHE_CAP = 12;
+  const cityCache = new Map<string, CachedCityEntry>();
+  let activeCityEntry: CachedCityEntry | null = null;
+
+  interface CachedPairEntry {
+    mesh: THREE.Mesh | null;
+    lines: THREE.LineSegments | null;
+    dispose(): void;
+  }
+  const PAIR_CACHE_CAP = 8;
+  const designCache = new Map<string, CachedPairEntry>();
+  const envelopeCache = new Map<string, CachedPairEntry>();
+  let activeDesign: CachedPairEntry | null = null;
+  let activeEnvelope: CachedPairEntry | null = null;
 
   let look: LookMode = "color-lines";
-  let time: TimeOfDay = "dusk";
+  let time: TimeOfDay = "night";
   let simMinutes: number = DEFAULT_SIM_MINUTES;
   let timeState: TimeOfDayState = sampleTimeState(simMinutes);
   let lineOpacity = 0.32;
 
   const camLocal = new THREE.Vector3(0, 180, 240);
+  const tmpProjMat = new THREE.Matrix4();
   const invProj = new THREE.Matrix4();
   const eyeClip = new THREE.Vector4();
   const sunVec = new THREE.Vector3();
   const lightVec = new THREE.Vector3();
+
+  // Cached shadow-map state: only re-render the shadow pass when geometry, sun angle, or 100 m camera cell changes.
+  let shadowDirty = true;
+  let lastShadowCellX = Number.NaN;
+  let lastShadowCellZ = Number.NaN;
+  const lastShadowSunDir = new THREE.Vector3(0, 0, 0);
+
+  function featureSig(fc: FeatureCollection): string {
+    const n = fc.features.length;
+    if (n === 0) return "0";
+    const f0 = fc.features[0];
+    const fN = fc.features[n - 1];
+    const p0 = f0.properties as { id?: string; base?: number; top?: number } | null;
+    const pN = fN.properties as { id?: string; base?: number; top?: number } | null;
+    const g0 = f0.geometry.type === "Polygon" ? f0.geometry.coordinates[0]?.[0] : null;
+    const gN = fN.geometry.type === "Polygon" ? fN.geometry.coordinates[0]?.[0] : null;
+    return `${n}|${p0?.id ?? ""}|${p0?.top ?? 0}|${pN?.top ?? 0}|${g0 ? `${g0[0].toFixed(5)},${g0[1].toFixed(5)}` : ""}|${gN ? `${gN[0].toFixed(5)},${gN[1].toFixed(5)}` : ""}`;
+  }
 
   function syncShaderUniforms(mat: THREE.ShaderMaterial, lp: LookPreset, s: TimeOfDayState) {
     mat.uniforms.uLightDir.value.set(s.lightDir[0], s.lightDir[1], s.lightDir[2]);
@@ -914,7 +947,7 @@ export function createStylized3DLayer(
     mat.uniforms.uPaperClay.value = lp.paperClay ? 1.0 : 0.0;
   }
 
-  function applyLookAndTime() {
+  function applyLookAndTime(repaint = true) {
     const lp = LOOK_PRESETS[look];
     const s = timeState;
 
@@ -952,45 +985,73 @@ export function createStylized3DLayer(
 
     envelopeLineMat.opacity = showLines ? Math.min(0.95, lineOpacity + 0.45) : 0.65;
 
-    if (cityLines) cityLines.visible = showLines;
-    if (designLines) designLines.visible = showLines;
+    if (activeCityEntry) {
+      if (activeCityEntry.bigLines) activeCityEntry.bigLines.visible = showLines;
+      if (activeCityEntry.smallLines) activeCityEntry.smallLines.visible = showLines && (mapRef ? mapRef.getZoom() >= DETAIL_ZOOM : true);
+    }
+    if (activeDesign?.lines) activeDesign.lines.visible = showLines;
 
-    mapRef?.triggerRepaint();
+    if (repaint) mapRef?.triggerRepaint();
   }
 
-  function replacePair(
-    oldMesh: THREE.Mesh | null,
-    oldLines: THREE.LineSegments | null,
-    bundle: ExtrudedBundle,
+  function swapCachedPair(
+    cache: Map<string, CachedPairEntry>,
+    prev: CachedPairEntry | null,
+    sig: string,
+    build: () => ExtrudedBundle,
     mat: THREE.Material,
     lineMat: THREE.LineBasicMaterial,
     renderOrder: number,
-  ): [THREE.Mesh | null, THREE.LineSegments | null] {
-    if (oldMesh) {
-      scene.remove(oldMesh);
-      oldMesh.geometry.dispose();
+  ): CachedPairEntry {
+    if (prev) {
+      if (prev.mesh) scene.remove(prev.mesh);
+      if (prev.lines) scene.remove(prev.lines);
     }
-    if (oldLines) {
-      scene.remove(oldLines);
-      oldLines.geometry.dispose();
+    let hit = cache.get(sig);
+    if (hit) {
+      // Refresh LRU order
+      cache.delete(sig);
+      cache.set(sig, hit);
+    } else {
+      const bundle = build();
+      let mesh: THREE.Mesh | null = null;
+      let lines: THREE.LineSegments | null = null;
+      if (bundle.meshGeom) {
+        mesh = new THREE.Mesh(bundle.meshGeom, mat);
+        mesh.frustumCulled = false;
+        mesh.renderOrder = renderOrder;
+      }
+      if (bundle.lineGeom) {
+        lines = new THREE.LineSegments(bundle.lineGeom, lineMat);
+        lines.frustumCulled = false;
+        lines.renderOrder = renderOrder + 1;
+      }
+      hit = {
+        mesh,
+        lines,
+        dispose() {
+          mesh?.geometry.dispose();
+          lines?.geometry.dispose();
+        },
+      };
+      cache.set(sig, hit);
+      if (cache.size > PAIR_CACHE_CAP) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined && oldestKey !== sig) {
+          const old = cache.get(oldestKey);
+          cache.delete(oldestKey);
+          old?.dispose();
+        }
+      }
     }
-    let nextMesh: THREE.Mesh | null = null;
-    let nextLines: THREE.LineSegments | null = null;
-    if (bundle.meshGeom) {
-      nextMesh = new THREE.Mesh(bundle.meshGeom, mat);
-      nextMesh.frustumCulled = false;
-      nextMesh.renderOrder = renderOrder;
-      scene.add(nextMesh);
+    if (hit.mesh) scene.add(hit.mesh);
+    if (hit.lines) {
+      hit.lines.visible = lineMat.visible;
+      scene.add(hit.lines);
     }
-    if (bundle.lineGeom) {
-      nextLines = new THREE.LineSegments(bundle.lineGeom, lineMat);
-      nextLines.frustumCulled = false;
-      nextLines.renderOrder = renderOrder + 1;
-      nextLines.visible = lineMat.visible;
-      scene.add(nextLines);
-    }
+    shadowDirty = true;
     mapRef?.triggerRepaint();
-    return [nextMesh, nextLines];
+    return hit;
   }
 
   const layer: CustomLayerInterface = {
@@ -1003,18 +1064,26 @@ export function createStylized3DLayer(
         canvas: map.getCanvas(),
         context: gl,
         antialias: true,
+        powerPreference: "high-performance",
       });
       renderer.autoClear = false;
-      if (opts.transparentGround) renderer.shadowMap.enabled = true;
+      if (opts.transparentGround) {
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.autoUpdate = false;
+        renderer.shadowMap.type = THREE.PCFShadowMap;
+        shadowDirty = true;
+      }
       applyLookAndTime();
     },
     render(_gl: WebGL2RenderingContext, options: CustomRenderMethodInput) {
       if (!renderer || !mapRef) return;
       const detailVisible = mapRef.getZoom() >= DETAIL_ZOOM;
-      if (citySmallMesh) citySmallMesh.visible = detailVisible;
-      if (citySmallLines) citySmallLines.visible = detailVisible;
-      const m = new THREE.Matrix4().fromArray(options.defaultProjectionData.mainMatrix as unknown as number[]);
-      camera.projectionMatrix.copy(m).multiply(modelMatrix);
+      if (activeCityEntry) {
+        activeCityEntry.smallGroup.visible = detailVisible;
+        if (activeCityEntry.smallLines) activeCityEntry.smallLines.visible = detailVisible && cityLineMat.visible;
+      }
+      tmpProjMat.fromArray(options.defaultProjectionData.mainMatrix as unknown as number[]);
+      camera.projectionMatrix.copy(tmpProjMat).multiply(modelMatrix);
 
       // Extract exact camera eye position in local Three.js metres from inverse(P * V * modelMatrix)
       if (Math.abs(camera.projectionMatrix.determinant()) > 1e-12) {
@@ -1037,22 +1106,41 @@ export function createStylized3DLayer(
         sunMesh.lookAt(camLocal);
       }
 
+      // Only re-render the shadow map when geometry changed, sun direction shifted noticeably,
+      // or the camera moved to a new 100 m shadow grid cell. Eliminates rendering the city twice per frame!
+      let runShadowPass = false;
       if (shadowLight.castShadow) {
-        // Keep the shadow frustum centred on the camera and aligned with the sun.
         const s = timeState;
         lightVec.set(s.sunDir[0], Math.max(0.05, s.sunDir[1]), s.sunDir[2]).normalize();
-        shadowLight.position.copy(camLocal).addScaledVector(lightVec, 600);
-        shadowLight.target.position.copy(camLocal);
-        shadowLight.target.updateMatrixWorld();
+        const cellX = Math.round(camLocal.x / 100) * 100;
+        const cellZ = Math.round(camLocal.z / 100) * 100;
+        const sunMoved = lastShadowSunDir.dot(lightVec) < 0.99985;
+        if (shadowDirty || cellX !== lastShadowCellX || cellZ !== lastShadowCellZ || sunMoved) {
+          lastShadowCellX = cellX;
+          lastShadowCellZ = cellZ;
+          lastShadowSunDir.copy(lightVec);
+          shadowLight.position.set(cellX, 0, cellZ).addScaledVector(lightVec, 600);
+          shadowLight.target.position.set(cellX, 0, cellZ);
+          shadowLight.target.updateMatrixWorld();
+          renderer.shadowMap.needsUpdate = true;
+          shadowDirty = false;
+          runShadowPass = true;
+        }
       }
 
-      // The shadow pass rebinds the framebuffer and viewport; restore MapLibre's own state afterwards.
-      const fb = _gl.getParameter(_gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
-      const vp = _gl.getParameter(_gl.VIEWPORT) as Int32Array;
-      renderer.resetState();
-      renderer.render(scene, camera);
-      _gl.bindFramebuffer(_gl.FRAMEBUFFER, fb);
-      _gl.viewport(vp[0], vp[1], vp[2], vp[3]);
+      // Only query & restore WebGL framebuffer/viewport when a shadow pass actually runs
+      // (avoids synchronous gl.getParameter pipeline stalls on 99%+ of frames).
+      if (runShadowPass) {
+        const fb = _gl.getParameter(_gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
+        const vp = _gl.getParameter(_gl.VIEWPORT) as Int32Array;
+        renderer.resetState();
+        renderer.render(scene, camera);
+        _gl.bindFramebuffer(_gl.FRAMEBUFFER, fb);
+        _gl.viewport(vp[0], vp[1], vp[2], vp[3]);
+      } else {
+        renderer.resetState();
+        renderer.render(scene, camera);
+      }
     },
     onRemove() {
       renderer?.dispose();
@@ -1061,57 +1149,141 @@ export function createStylized3DLayer(
     },
   };
 
+  function makeBucketGroup(buckets: Record<ArchMaterialBucket, THREE.BufferGeometry | null>): THREE.Group {
+    const group = new THREE.Group();
+    for (const bucket of Object.keys(buckets) as ArchMaterialBucket[]) {
+      const geom = buckets[bucket];
+      if (!geom) continue;
+      const mesh = new THREE.Mesh(geom, photoMats[bucket]);
+      mesh.castShadow = bucket !== "trim";
+      mesh.receiveShadow = true;
+      mesh.frustumCulled = false;
+      group.add(mesh);
+    }
+    return group;
+  }
+
   return {
     layer,
-    setCityBuildings(fc: FeatureCollection, focusLL: LL) {
-      const big: Feature[] = [];
-      const small: Feature[] = [];
-      for (const f of fc.features) (((f.properties?.top as number) ?? 0) >= FAR_MIN_HEIGHT_M ? big : small).push(f);
-      const opts = { defaultColor: "#e4d8c4", focusLL, foregroundRadiusM: FOREGROUND_RADIUS_M, edgeThresholdDeg: 20 };
-      // Photoreal PBR facades replace the flat shader meshes; the edge lines from the bundles stay.
-      const bigBundle = buildExtrudedBundle({ type: "FeatureCollection", features: big }, origin, opts);
-      const smallBundle = buildExtrudedBundle({ type: "FeatureCollection", features: small }, origin, opts);
-      bigBundle.meshGeom?.dispose();
-      smallBundle.meshGeom?.dispose();
-      [cityMesh, cityLines] = replacePair(cityMesh, cityLines, { ...bigBundle, meshGeom: null }, cityMat, cityLineMat, 1);
-      [citySmallMesh, citySmallLines] = replacePair(citySmallMesh, citySmallLines, { ...smallBundle, meshGeom: null }, cityMat, cityLineMat, 1);
-      for (const child of photoGroup.children as THREE.Mesh[]) child.geometry.dispose();
-      photoGroup.clear();
-      const photo = buildPhotorealCityGeometry(fc, origin, lonLatToLocalEN(focusLL, origin), FOREGROUND_RADIUS_M);
-      for (const bucket of Object.keys(photo.buckets) as ArchMaterialBucket[]) {
-        const geom = photo.buckets[bucket];
-        if (!geom) continue;
-        const mesh = new THREE.Mesh(geom, photoMats[bucket]);
-        mesh.castShadow = bucket !== "trim";
-        mesh.receiveShadow = true;
-        mesh.frustumCulled = false;
-        photoGroup.add(mesh);
+    setCityBuildings(fc: FeatureCollection, focusLL: LL, cacheKey?: string) {
+      const key = cacheKey ?? `${fc.features.length}|${Math.round(focusLL.lon * 2000)},${Math.round(focusLL.lat * 2000)}`;
+      if (activeCityEntry) {
+        photoGroup.remove(activeCityEntry.bigGroup);
+        photoGroup.remove(activeCityEntry.smallGroup);
+        if (activeCityEntry.bigLines) scene.remove(activeCityEntry.bigLines);
+        if (activeCityEntry.smallLines) scene.remove(activeCityEntry.smallLines);
       }
+
+      let entry = cityCache.get(key);
+      if (entry) {
+        // Instant in-memory GPU cache hit: refresh LRU order, zero CPU extrusion!
+        cityCache.delete(key);
+        cityCache.set(key, entry);
+      } else {
+        // Single-pass build: photoreal PBR buckets (big + small LOD) AND ink outlines in one traversal.
+        const lod = buildPhotorealCityLOD(fc, origin, lonLatToLocalEN(focusLL, origin), FOREGROUND_RADIUS_M, FAR_MIN_HEIGHT_M);
+        const bigGroup = makeBucketGroup(lod.big.buckets);
+        const smallGroup = makeBucketGroup(lod.small.buckets);
+        let bigLines: THREE.LineSegments | null = null;
+        let smallLines: THREE.LineSegments | null = null;
+        if (lod.bigLines) {
+          bigLines = new THREE.LineSegments(lod.bigLines, cityLineMat);
+          bigLines.frustumCulled = false;
+          bigLines.renderOrder = 2;
+        }
+        if (lod.smallLines) {
+          smallLines = new THREE.LineSegments(lod.smallLines, cityLineMat);
+          smallLines.frustumCulled = false;
+          smallLines.renderOrder = 2;
+        }
+        entry = {
+          bigGroup,
+          smallGroup,
+          bigLines,
+          smallLines,
+          dispose() {
+            for (const c of bigGroup.children as THREE.Mesh[]) c.geometry.dispose();
+            for (const c of smallGroup.children as THREE.Mesh[]) c.geometry.dispose();
+            bigLines?.geometry.dispose();
+            smallLines?.geometry.dispose();
+          },
+        };
+        cityCache.set(key, entry);
+        if (cityCache.size > CITY_CACHE_CAP) {
+          const oldestKey = cityCache.keys().next().value;
+          if (oldestKey !== undefined && oldestKey !== key) {
+            const old = cityCache.get(oldestKey);
+            cityCache.delete(oldestKey);
+            old?.dispose();
+          }
+        }
+      }
+
+      activeCityEntry = entry;
+      const detailVisible = mapRef ? mapRef.getZoom() >= DETAIL_ZOOM : true;
+      entry.smallGroup.visible = detailVisible;
+      photoGroup.add(entry.bigGroup);
+      photoGroup.add(entry.smallGroup);
+      if (entry.bigLines) {
+        entry.bigLines.visible = cityLineMat.visible;
+        scene.add(entry.bigLines);
+      }
+      if (entry.smallLines) {
+        entry.smallLines.visible = cityLineMat.visible && detailVisible;
+        scene.add(entry.smallLines);
+      }
+      shadowDirty = true;
+      mapRef?.triggerRepaint();
     },
     setCityExtras(extras: { elevatedRails?: FeatureCollection<LineString> }) {
-      for (const o of extraObjects) scene.remove(o);
-      extraObjects = [];
-      if (extras.elevatedRails && extras.elevatedRails.features.length > 0) {
-        const viaduct: BTSViaduct3D = buildBTSViaduct3D(extras.elevatedRails, origin, extraViaductMat);
-        scene.add(viaduct.group);
-        extraObjects.push(viaduct.group);
+      const rails = extras.elevatedRails;
+      const n = rails?.features.length ?? 0;
+      const firstCoord = n > 0 ? rails!.features[0].geometry.coordinates[0] : null;
+      const sig = n > 0 && firstCoord ? `${n}|${firstCoord[0].toFixed(5)},${firstCoord[1].toFixed(5)}` : "0";
+      if (sig === lastRailsSig) return;
+      lastRailsSig = sig;
+      if (activeViaduct) {
+        scene.remove(activeViaduct.group);
+        activeViaduct.dispose();
+        activeViaduct = null;
       }
+      if (rails && n > 0) {
+        activeViaduct = buildBTSViaduct3D(rails, origin, extraViaductMat);
+        scene.add(activeViaduct.group);
+      }
+      shadowDirty = true;
     },
     setDesign(fc: FeatureCollection) {
-      const bundle = buildExtrudedBundle(fc, origin, {
-        defaultColor: "#cc7a4b",
-        foregroundRadiusM: Infinity,
-        edgeThresholdDeg: 15,
-      });
-      [designMesh, designLines] = replacePair(designMesh, designLines, bundle, designMat, designLineMat, 3);
+      const sig = featureSig(fc);
+      activeDesign = swapCachedPair(
+        designCache,
+        activeDesign,
+        sig,
+        () => buildExtrudedBundle(fc, origin, {
+          defaultColor: "#cc7a4b",
+          foregroundRadiusM: Infinity,
+          edgeThresholdDeg: 15,
+        }),
+        designMat,
+        designLineMat,
+        3,
+      );
     },
     setEnvelope(fc: FeatureCollection) {
-      const bundle = buildExtrudedBundle(fc, origin, {
-        defaultColor: "#3b82c4",
-        foregroundRadiusM: Infinity,
-        edgeThresholdDeg: 15,
-      });
-      [envelopeMesh, envelopeLines] = replacePair(envelopeMesh, envelopeLines, bundle, envelopeMat, envelopeLineMat, 5);
+      const sig = featureSig(fc);
+      activeEnvelope = swapCachedPair(
+        envelopeCache,
+        activeEnvelope,
+        sig,
+        () => buildExtrudedBundle(fc, origin, {
+          defaultColor: "#3b82c4",
+          foregroundRadiusM: Infinity,
+          edgeThresholdDeg: 15,
+        }),
+        envelopeMat,
+        envelopeLineMat,
+        5,
+      );
     },
     setLook(next: LookMode) {
       look = next;
@@ -1123,7 +1295,7 @@ export function createStylized3DLayer(
       timeState = sampleTimeState(simMinutes);
       applyLookAndTime();
     },
-    setTimeMinutes(minutes: number): TimeOfDayState {
+    setTimeMinutes(minutes: number, repaint = true): TimeOfDayState {
       timeState = sampleTimeState(minutes);
       simMinutes = timeState.minutes;
       time =
@@ -1132,7 +1304,7 @@ export function createStylized3DLayer(
           : timeState.phase.id === "golden" || timeState.phase.id === "sunset" || timeState.phase.id === "dawn"
             ? "dusk"
             : "day";
-      applyLookAndTime();
+      applyLookAndTime(repaint);
       return timeState;
     },
     setLineOpacity(opacity: number) {
@@ -1143,24 +1315,42 @@ export function createStylized3DLayer(
       return { look, time, minutes: simMinutes, lineOpacity, foregroundRadiusM: FOREGROUND_RADIUS_M };
     },
     dispose() {
-      if (cityMesh) { scene.remove(cityMesh); cityMesh.geometry.dispose(); cityMesh = null; }
-      if (cityLines) { scene.remove(cityLines); cityLines.geometry.dispose(); cityLines = null; }
-      if (citySmallMesh) { scene.remove(citySmallMesh); citySmallMesh.geometry.dispose(); citySmallMesh = null; }
-      if (citySmallLines) { scene.remove(citySmallLines); citySmallLines.geometry.dispose(); citySmallLines = null; }
-      if (designMesh) { scene.remove(designMesh); designMesh.geometry.dispose(); designMesh = null; }
-      if (designLines) { scene.remove(designLines); designLines.geometry.dispose(); designLines = null; }
-      if (envelopeMesh) { scene.remove(envelopeMesh); envelopeMesh.geometry.dispose(); envelopeMesh = null; }
-      if (envelopeLines) { scene.remove(envelopeLines); envelopeLines.geometry.dispose(); envelopeLines = null; }
+      if (activeCityEntry) {
+        photoGroup.remove(activeCityEntry.bigGroup);
+        photoGroup.remove(activeCityEntry.smallGroup);
+        if (activeCityEntry.bigLines) scene.remove(activeCityEntry.bigLines);
+        if (activeCityEntry.smallLines) scene.remove(activeCityEntry.smallLines);
+        activeCityEntry = null;
+      }
+      for (const e of cityCache.values()) e.dispose();
+      cityCache.clear();
+      if (activeDesign) {
+        if (activeDesign.mesh) scene.remove(activeDesign.mesh);
+        if (activeDesign.lines) scene.remove(activeDesign.lines);
+        activeDesign = null;
+      }
+      for (const e of designCache.values()) e.dispose();
+      designCache.clear();
+      if (activeEnvelope) {
+        if (activeEnvelope.mesh) scene.remove(activeEnvelope.mesh);
+        if (activeEnvelope.lines) scene.remove(activeEnvelope.lines);
+        activeEnvelope = null;
+      }
+      for (const e of envelopeCache.values()) e.dispose();
+      envelopeCache.clear();
       scene.remove(sunMesh);
       sunGeom.dispose();
       sunMat.dispose();
       cityMat.dispose();
-      for (const child of photoGroup.children as THREE.Mesh[]) child.geometry.dispose();
       photoGroup.clear();
       scene.remove(photoGroup);
       for (const m of Object.values(photoMats)) m.dispose();
       photoTextures?.dispose();
-      for (const o of extraObjects) scene.remove(o);
+      if (activeViaduct) {
+        scene.remove(activeViaduct.group);
+        activeViaduct.dispose();
+        activeViaduct = null;
+      }
       extraViaductMat.dispose();
       if (shadowGround) { scene.remove(shadowGround); shadowGround.geometry.dispose(); (shadowGround.material as THREE.Material).dispose(); }
       designMat.dispose();

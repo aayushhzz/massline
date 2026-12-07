@@ -44,7 +44,7 @@ function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingCo
   return [canvas, ctx];
 }
 
-function toTexture(canvas: HTMLCanvasElement, srgb: boolean, anisotropy = 8): THREE.CanvasTexture {
+function toTexture(canvas: HTMLCanvasElement, srgb: boolean, anisotropy = srgb ? 4 : 1): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
@@ -847,6 +847,44 @@ function createFoliageAlphaTexture(seed = 201): THREE.CanvasTexture {
   tex.anisotropy = 4;
   tex.needsUpdate = true;
   return tex;
+}
+
+export interface FacadeTextures {
+  glass: PBRTextureSet;
+  concrete: PBRTextureSet;
+  masonry: PBRTextureSet;
+  storefront: PBRTextureSet;
+  roof: PBRTextureSet;
+  paving: PBRTextureSet;
+  dispose(): void;
+}
+
+/** Generate only the 6 PBR facade/roof/trim texture sets actually bound by stylized3d (cuts startup CPU & GPU VRAM ~45%). */
+export function createFacadeTextures(): FacadeTextures | null {
+  if (typeof document === "undefined") return null;
+  const glass = createGlassFacadeSet({
+    glassBase: [66, 86, 100],
+    spandrelHex: "#46505a",
+    mullionHex: "#2d343c",
+    seed: 11,
+    litChance: 0.24,
+  });
+  const concrete = createConcreteCondoSet(21);
+  const masonry = createMasonryFacadeSet(43);
+  const storefront = createStorefrontSet(67);
+  const roof = createRoofSet(81);
+  const paving = createPavingSet(121);
+  return {
+    glass, concrete, masonry, storefront, roof, paving,
+    dispose() {
+      glass.dispose();
+      concrete.dispose();
+      masonry.dispose();
+      storefront.dispose();
+      roof.dispose();
+      paving.dispose();
+    },
+  };
 }
 
 export function createCityTextures(): CityTextures | null {

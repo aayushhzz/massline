@@ -53,11 +53,15 @@ const TILE_GRID = tileGrid(CENTER);
 const TILE_CAP = 36; // most tiles kept at once, nearest the view first
 let wantedTiles: TileId[] = [];
 let wantedKeys = new Set<string>();
-// Offline fallback: shown in tiles around the initial center.
+// Offline fallback: shown in tiles around the initial center (LRU memory cache).
 let bakedSite: SiteData | null = null;
+const TILE_MEMORY_CAP = 96;
 const bakedTiles = new Map<string, SiteData>();
-// Per-tile scene cache. An entry is reused while its tile data and plot inputs are unchanged.
+// Per-tile scene LRU cache. An entry is reused while its tile data and plot inputs are unchanged.
 const tileScenes = new Map<string, { data: SiteData; inputs: string; scene: CitySceneFCs }>();
+// Vector-tile scene LRU cache so panning back over visited Bangkok cells avoids rebuilding CitySceneFCs.
+const VECTOR_SCENE_CACHE_CAP = 24;
+const vectorSceneCache = new Map<string, { site: SiteData; box: BBox; scene: CitySceneFCs }>();
 let siteStatus = "Offline fallback ready";
 let dragIndex: number | null = null;
 let draggingPlot = false;
@@ -103,6 +107,51 @@ let timeLoopStarted = false;
 let lastMapPaintUpdateMs = -Infinity;
 let lastBasemapPalette: string | null = null;
 let lastSkyUpdateMs = -Infinity;
+let lastRoadColorHex = "";
+let lastSidewalkColorHex = "";
+let lastSkyKey = "";
+let lastAppliedTimeMs = -Infinity;
+
+// Cached #city-clock DOM refs & dirty state so updateClockUI never queries or mutates the DOM unnecessarily.
+let clockDom: {
+  card: HTMLElement | null;
+  digits: HTMLElement | null;
+  period: HTMLElement | null;
+  phase: HTMLElement | null;
+  icon: HTMLElement | null;
+  liveText: HTMLElement | null;
+  slider: HTMLInputElement | null;
+  playBtn: HTMLElement | null;
+  speedBtn: HTMLElement | null;
+  presetBtns: HTMLButtonElement[];
+} | null = null;
+let lastClockDigits = "";
+let lastClockPeriod = "";
+let lastClockPhase = "";
+let lastClockIcon = "";
+let lastClockPaused: boolean | null = null;
+let lastClockNight: boolean | null = null;
+let lastClockSpeedIdx = -1;
+let lastClockSliderMin = -1;
+let lastClockPreset: TimePresetId | null | undefined = undefined;
+
+function getClockDom() {
+  if (!clockDom) {
+    clockDom = {
+      card: document.getElementById("city-clock"),
+      digits: document.getElementById("clock-digits"),
+      period: document.getElementById("clock-period"),
+      phase: document.getElementById("clock-phase"),
+      icon: document.getElementById("clock-icon"),
+      liveText: document.getElementById("clock-live-text"),
+      slider: document.getElementById("time-slider") as HTMLInputElement | null,
+      playBtn: document.getElementById("time-play"),
+      speedBtn: document.getElementById("time-speed"),
+      presetBtns: Array.from(document.querySelectorAll<HTMLButtonElement>("#city-clock button[data-preset]")),
+    };
+  }
+  return clockDom;
+}
 
 const PHASE_ICON: Record<TimeOfDayState["phase"]["icon"], string> = {
   sunrise: "🌅",
@@ -128,35 +177,56 @@ function parseInitialTimeParam(): number {
 }
 
 function updateClockUI(state: TimeOfDayState) {
-  const card = document.getElementById("city-clock");
-  const digitsEl = document.getElementById("clock-digits");
-  const periodEl = document.getElementById("clock-period");
-  const phaseEl = document.getElementById("clock-phase");
-  const iconEl = document.getElementById("clock-icon");
-  const liveTextEl = document.getElementById("clock-live-text");
-  const sliderEl = document.getElementById("time-slider") as HTMLInputElement | null;
-  const playBtn = document.getElementById("time-play");
-  const speedBtn = document.getElementById("time-speed");
+  const d = getClockDom();
 
+  let digits: string;
+  let period: string;
   if (clockUse12h) {
     const f = formatClock12(state.minutes);
-    if (digitsEl) digitsEl.textContent = f.time;
-    if (periodEl) periodEl.textContent = f.period;
+    digits = f.time;
+    period = f.period;
   } else {
-    if (digitsEl) digitsEl.textContent = formatClock24(state.minutes);
-    if (periodEl) periodEl.textContent = "";
+    digits = formatClock24(state.minutes);
+    period = "";
   }
-  if (phaseEl) phaseEl.textContent = `${state.phase.label} · Simulated`;
-  if (iconEl) iconEl.textContent = PHASE_ICON[state.phase.icon];
-  if (card) {
-    card.classList.toggle("paused", !simPlaying);
-    card.classList.toggle("night", !state.phase.isDay);
+  if (digits !== lastClockDigits) {
+    lastClockDigits = digits;
+    if (d.digits) d.digits.textContent = digits;
   }
-  if (liveTextEl) liveTextEl.textContent = simPlaying ? "LIVE" : "PAUSED";
-  if (playBtn) playBtn.textContent = simPlaying ? "Pause" : "Play";
-  if (speedBtn) speedBtn.textContent = `${SPEED_STEPS[simSpeedIdx]}×`;
-  if (sliderEl && !isScrubbingTime) {
-    sliderEl.value = String(Math.floor(state.minutes));
+  if (period !== lastClockPeriod) {
+    lastClockPeriod = period;
+    if (d.period) d.period.textContent = period;
+  }
+  const phaseStr = `${state.phase.label} · Simulated`;
+  if (phaseStr !== lastClockPhase) {
+    lastClockPhase = phaseStr;
+    if (d.phase) d.phase.textContent = phaseStr;
+  }
+  const iconStr = PHASE_ICON[state.phase.icon];
+  if (iconStr !== lastClockIcon) {
+    lastClockIcon = iconStr;
+    if (d.icon) d.icon.textContent = iconStr;
+  }
+  const paused = !simPlaying;
+  if (paused !== lastClockPaused) {
+    lastClockPaused = paused;
+    if (d.card) d.card.classList.toggle("paused", paused);
+    if (d.liveText) d.liveText.textContent = simPlaying ? "LIVE" : "PAUSED";
+    if (d.playBtn) d.playBtn.textContent = simPlaying ? "Pause" : "Play";
+  }
+  const night = !state.phase.isDay;
+  if (night !== lastClockNight) {
+    lastClockNight = night;
+    if (d.card) d.card.classList.toggle("night", night);
+  }
+  if (simSpeedIdx !== lastClockSpeedIdx) {
+    lastClockSpeedIdx = simSpeedIdx;
+    if (d.speedBtn) d.speedBtn.textContent = `${SPEED_STEPS[simSpeedIdx]}×`;
+  }
+  const sliderMin = Math.floor(state.minutes);
+  if (d.slider && !isScrubbingTime && sliderMin !== lastClockSliderMin) {
+    lastClockSliderMin = sliderMin;
+    d.slider.value = String(sliderMin);
   }
 
   // Highlight nearest preset if within 22 minutes
@@ -168,9 +238,12 @@ function updateClockUI(state: TimeOfDayState) {
       break;
     }
   }
-  document.querySelectorAll<HTMLButtonElement>("#city-clock button[data-preset]").forEach((btn) => {
-    btn.classList.toggle("on", btn.dataset.preset === activePreset);
-  });
+  if (activePreset !== lastClockPreset) {
+    lastClockPreset = activePreset;
+    for (const btn of d.presetBtns) {
+      btn.classList.toggle("on", btn.dataset.preset === activePreset);
+    }
+  }
 }
 
 // Map the continuous sim state onto the basemap's Day / Dusk / Night palettes (same buckets as the 3D layer).
@@ -183,12 +256,18 @@ function basemapTimeOf(s: { phase: { id: string } }): "day" | "dusk" | "night" {
 
 function applySimTime(nextMinutes: number, forceMapPaint = false) {
   simMinutes = normalizeMinutes(nextMinutes);
-  const state = stylized3D.setTimeMinutes(simMinutes);
+  const now = performance.now();
+  // During passive playback, update 3D uniforms smoothly (~20 Hz) rather than forcing 120 Hz repaints
+  // when the camera is idle; active camera motion already renders at native display refresh rate.
+  const shouldUpdate3D = forceMapPaint || now - lastAppliedTimeMs >= 50;
+  if (!shouldUpdate3D) return;
+  lastAppliedTimeMs = now;
+
+  const state = stylized3D.setTimeMinutes(simMinutes, forceMapPaint || !map.isMoving());
   updateClockUI(state);
   if (!mapReady) return;
 
-  const now = performance.now();
-  if (forceMapPaint || now - lastMapPaintUpdateMs >= 120) {
+  if (forceMapPaint || now - lastMapPaintUpdateMs >= 160) {
     lastMapPaintUpdateMs = now;
     const palette = basemapTimeOf(state);
     // The basemap restyle re-evaluates paint for every building tile, so run it only when the palette changes.
@@ -196,13 +275,23 @@ function applySimTime(nextMinutes: number, forceMapPaint = false) {
       lastBasemapPalette = palette;
       applyBasemapTime(map, palette);
     }
-    map.setPaintProperty("site-roads", "line-color", state.roadColorHex);
-    map.setPaintProperty("site-roads-casing", "line-color", state.sidewalkColorHex);
-    // Sky and light change slowly; updating them once a second is visually identical and cheaper.
+    if (forceMapPaint || state.roadColorHex !== lastRoadColorHex) {
+      lastRoadColorHex = state.roadColorHex;
+      map.setPaintProperty("site-roads", "line-color", state.roadColorHex);
+    }
+    if (forceMapPaint || state.sidewalkColorHex !== lastSidewalkColorHex) {
+      lastSidewalkColorHex = state.sidewalkColorHex;
+      map.setPaintProperty("site-roads-casing", "line-color", state.sidewalkColorHex);
+    }
+    // Sky and light change slowly; updating them once a second (and only when changed) is visually identical and cheaper.
     if (forceMapPaint || now - lastSkyUpdateMs >= 1000) {
       lastSkyUpdateMs = now;
-      map.setSky(state.mapSky);
-      map.setLight({ anchor: "map", ...state.mapLight });
+      const skyKey = `${state.mapSky["sky-color"]}|${state.mapSky["horizon-color"]}|${state.mapLight.color}|${state.mapLight.intensity.toFixed(2)}`;
+      if (forceMapPaint || skyKey !== lastSkyKey) {
+        lastSkyKey = skyKey;
+        map.setSky(state.mapSky);
+        map.setLight({ anchor: "map", ...state.mapLight });
+      }
     }
   }
 }
@@ -231,8 +320,52 @@ const map = new MaplibreMap({
   pitch: IS_TEST ? 55 : AERIAL_VIEW.pitch,
   bearing: IS_TEST ? -20 : AERIAL_VIEW.bearing,
   maxPitch: 80,
+  maxTileCacheSize: 128,
+  fadeDuration: 0,
+  refreshExpiredTiles: false,
+  canvasContextAttributes: { antialias: true, powerPreference: "high-performance" },
 });
 const stylized3D = createStylized3DLayer("stylized-3d", CENTER, { transparentGround: !IS_TEST });
+
+// Adaptive pixelRatio guard: preserves full native Retina when within the 120 FPS (8.33 ms) budget,
+// and steps down gently only if sustained frame intervals during active motion exceed budget on slower GPUs.
+if (!IS_TEST && typeof window !== "undefined") {
+  const nativeDpr = Math.min(window.devicePixelRatio || 1, 2);
+  let activeDpr = nativeDpr;
+  let slowStreak = 0;
+  let fastStreak = 0;
+  let lastFrameTs = 0;
+  map.on("render", () => {
+    const now = performance.now();
+    if (!map.isMoving()) {
+      lastFrameTs = 0;
+      return;
+    }
+    if (lastFrameTs > 0) {
+      const dt = now - lastFrameTs;
+      if (dt > 11.5 && dt < 200) {
+        slowStreak++;
+        fastStreak = 0;
+        if (slowStreak >= 24 && activeDpr > 1.25) {
+          activeDpr = Math.max(1.25, Number((activeDpr - 0.25).toFixed(2)));
+          map.setPixelRatio(activeDpr);
+          slowStreak = 0;
+        }
+      } else if (dt > 0 && dt < 8.5) {
+        fastStreak++;
+        slowStreak = 0;
+        if (fastStreak >= 120 && activeDpr < nativeDpr) {
+          activeDpr = Math.min(nativeDpr, Number((activeDpr + 0.25).toFixed(2)));
+          map.setPixelRatio(activeDpr);
+          fastStreak = 0;
+        }
+      } else {
+        slowStreak = 0;
+      }
+    }
+    lastFrameTs = now;
+  });
+}
 
 function plotCenter(): LL {
   const ring = model.valid?.ring;
@@ -423,9 +556,9 @@ function siteObjectId(d: SiteData | null): string {
 }
 
 const VECTOR_DETAIL_ZOOM = 13.0;
-const VECTOR_DETAIL_RADIUS_M = 1800;
-const VECTOR_BUILDING_CAP = 2200;
-const VECTOR_ROAD_CAP = 700;
+const RENDER_RADIUS_M = 600;
+const VECTOR_BUILDING_CAP = 4500;
+const VECTOR_ROAD_CAP = 900;
 const VECTOR_GREEN_CAP = 200;
 let lastVectorCounts = { buildings: 0, roads: 0 };
 
@@ -439,28 +572,36 @@ const ROAD_CLASS_MAP: Record<string, string> = {
   service: "service",
 };
 
-// Extract decoded offline vector-tile buildings, roads, and parks near the camera so the full city
-// renders in the stylized-3D + city3D look with zero network API calls.
+// Extract decoded offline vector-tile buildings, roads, and parks within a 600 m radius of the camera
+// so the city renders in the stylized-3D + city3D look with zero network API calls.
 function queryOpenFreeMapSite(center: LL, excludeBoxes: BBox[]): { site: SiteData; box: BBox } | null {
   if (IS_TEST || !mapReady || map.getZoom() < VECTOR_DETAIL_ZOOM || !map.getSource("openfreemap")) return null;
   const b = map.getBounds();
-  const maxBox = bboxAround([center], VECTOR_DETAIL_RADIUS_M);
+  const maxBox = bboxAround([center], RENDER_RADIUS_M);
   const box: BBox = {
     south: Math.max(b.getSouth(), maxBox.south),
     north: Math.min(b.getNorth(), maxBox.north),
     west: Math.max(b.getWest(), maxBox.west),
     east: Math.min(b.getEast(), maxBox.east),
   };
+  const mPerDegLat = 111_320;
+  const mPerDegLon = 111_320 * Math.cos((center.lat * Math.PI) / 180);
+  const radiusSqM = RENDER_RADIUS_M * RENDER_RADIUS_M;
+  const distSqM = (lon: number, lat: number) => {
+    const dx = (lon - center.lon) * mPerDegLon;
+    const dy = (lat - center.lat) * mPerDegLat;
+    return dx * dx + dy * dy;
+  };
   const inBox = (lon: number, lat: number, bb: BBox) => lat >= bb.south && lat <= bb.north && lon >= bb.west && lon <= bb.east;
+  const inRadius = (lon: number, lat: number) => distSqM(lon, lat) <= radiusSqM;
   const inExcluded = (lon: number, lat: number) => excludeBoxes.some((eb) => inBox(lon, lat, eb));
-  const distSq = (lon: number, lat: number) => (lon - center.lon) ** 2 + (lat - center.lat) ** 2;
 
   const rawBuildings: { d2: number; b: Building }[] = [];
   const seenBuildings = new Set<string>();
   const pushBuilding = (ring: number[][], props: Record<string, unknown>) => {
     if (ring.length < 3) return;
     const [lon0, lat0] = ring[0];
-    if (!inBox(lon0, lat0, box) || inExcluded(lon0, lat0)) return;
+    if (!inBox(lon0, lat0, box) || !inRadius(lon0, lat0) || inExcluded(lon0, lat0)) return;
     const rawH = Number(props.render_height ?? 10);
     if (!Number.isFinite(rawH)) return;
     const key = `${lon0.toFixed(5)},${lat0.toFixed(5)}`;
@@ -468,7 +609,7 @@ function queryOpenFreeMapSite(center: LL, excludeBoxes: BBox[]): { site: SiteDat
     seenBuildings.add(key);
     const minH = Number(props.render_min_height ?? 0);
     rawBuildings.push({
-      d2: distSq(lon0, lat0),
+      d2: distSqM(lon0, lat0),
       b: {
         kind: "building",
         coords: ring.map(([lon, lat]) => ({ lon, lat })),
@@ -497,12 +638,12 @@ function queryOpenFreeMapSite(center: LL, excludeBoxes: BBox[]): { site: SiteDat
     const highway = ROAD_CLASS_MAP[String(props.class ?? "")];
     if (!highway) return;
     const mid = line[Math.floor(line.length / 2)];
-    if (!inBox(mid[0], mid[1], box) || inExcluded(mid[0], mid[1])) return;
+    if (!inBox(mid[0], mid[1], box) || !inRadius(mid[0], mid[1]) || inExcluded(mid[0], mid[1])) return;
     const key = `${line[0][0].toFixed(5)},${line[0][1].toFixed(5)}->${line[line.length - 1][0].toFixed(5)},${line[line.length - 1][1].toFixed(5)}`;
     if (seenRoads.has(key)) return;
     seenRoads.add(key);
     rawRoads.push({
-      d2: distSq(mid[0], mid[1]),
+      d2: distSqM(mid[0], mid[1]),
       r: {
         kind: "road",
         coords: line.map(([lon, lat]) => ({ lon, lat })),
@@ -528,7 +669,7 @@ function queryOpenFreeMapSite(center: LL, excludeBoxes: BBox[]): { site: SiteDat
   const pushGreen = (ring: number[][]) => {
     if (greens.length >= VECTOR_GREEN_CAP || ring.length < 3) return;
     const [lon0, lat0] = ring[0];
-    if (!inBox(lon0, lat0, box) || inExcluded(lon0, lat0)) return;
+    if (!inBox(lon0, lat0, box) || !inRadius(lon0, lat0) || inExcluded(lon0, lat0)) return;
     const key = `${lon0.toFixed(5)},${lat0.toFixed(5)}`;
     if (seenGreens.has(key)) return;
     seenGreens.add(key);
@@ -549,6 +690,15 @@ function queryOpenFreeMapSite(center: LL, excludeBoxes: BBox[]): { site: SiteDat
   return buildings.length > 0 || roads.length > 0 ? { site: { buildings, roads, greens }, box } : null;
 }
 
+function lruSet<K, V>(cache: Map<K, V>, key: K, val: V, cap: number) {
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, val);
+  if (cache.size > cap) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+}
+
 function renderCityContext() {
   // Defer the expensive city rebuild while dragging; endPlotOrVertexDrag rebuilds once on release.
   if (dragIndex !== null || draggingPlot) return;
@@ -559,25 +709,36 @@ function renderCityContext() {
   const inputs = plotInputKey();
   const tiles = renderedTiles();
   const parts: CitySceneFCs[] = [];
-  const onScreen = new Set<string>();
   const activeBoxes: BBox[] = [];
   for (const { tile, key: tileId, data } of tiles) {
-    onScreen.add(tileId);
     if (data.buildings.length > 0 || data.roads.length > 0) activeBoxes.push(tileBox(TILE_GRID, tile));
     let hit = tileScenes.get(tileId);
     if (!hit || hit.data !== data || hit.inputs !== inputs) {
       hit = { data, inputs, scene: buildCityScene({ site: data, plotRing, center: CENTER, buildingType, disabledRules, preserveRealContext: true }) };
-      tileScenes.set(tileId, hit);
     }
+    lruSet(tileScenes, tileId, hit, TILE_MEMORY_CAP);
     parts.push(hit.scene);
   }
-  for (const k of [...tileScenes.keys()]) if (!onScreen.has(k)) tileScenes.delete(k);
 
   const focus = viewFocusCenter();
-  const vec = queryOpenFreeMapSite(focus, activeBoxes);
-  if (vec) {
-    parts.push(buildCityScene({ site: vec.site, plotRing, center: focus, buildingType, disabledRules, preserveRealContext: true }));
-    activeBoxes.push(vec.box);
+  const vecCellKey = mapReady && map.getZoom() >= VECTOR_DETAIL_ZOOM
+    ? `${Math.round(focus.lon / 0.001)},${Math.round(focus.lat / 0.001)}|${inputs}|${activeBoxes.length}`
+    : "";
+  let vecEntry = vecCellKey ? vectorSceneCache.get(vecCellKey) : undefined;
+  let vec: { site: SiteData; box: BBox } | null = null;
+  if (vecEntry) {
+    lruSet(vectorSceneCache, vecCellKey, vecEntry, VECTOR_SCENE_CACHE_CAP);
+    vec = { site: vecEntry.site, box: vecEntry.box };
+    parts.push(vecEntry.scene);
+    activeBoxes.push(vecEntry.box);
+  } else if (vecCellKey) {
+    vec = queryOpenFreeMapSite(focus, activeBoxes);
+    if (vec) {
+      const vecScene = buildCityScene({ site: vec.site, plotRing, center: focus, buildingType, disabledRules, preserveRealContext: true });
+      lruSet(vectorSceneCache, vecCellKey, { site: vec.site, box: vec.box, scene: vecScene }, VECTOR_SCENE_CACHE_CAP);
+      parts.push(vecScene);
+      activeBoxes.push(vec.box);
+    }
   }
 
   const emptyRealSite: SiteData = { buildings: [], roads: [] };
@@ -603,16 +764,17 @@ function renderCityContext() {
   setData("site-grass", scene.grass);
   setData("site-roads", scene.roads);
   setData("site-crosswalks", scene.crosswalks);
-  setData("site-buildings", scene.buildings);
+  // site-buildings is rendered exclusively by the Three.js stylized-3d layer (avoid duplicate MapLibre GeoJSON upload).
   setData("site-trees", scene.trees);
   setData("site-props", scene.props);
   setData("site-vehicles", scene.vehicles);
   // Re-extruding ~1,600 buildings is the costliest step. Its only plot dependence is the focus point
   // (for edge lines), so rebuild it only when the building set or a 50 m focus cell changes.
+  // Passing buildingsKey lets stylized3D reuse cached GPU BufferGeometries in memory on pan-back.
   const buildingsKey = [tilesKey(tiles), buildingType, [...disabledRules].sort().join(","), scene.buildings.features.length, Math.round(focus.lon / 0.0005), Math.round(focus.lat / 0.0005)].join("|");
   if (buildingsKey !== cityBuildingsKey) {
     cityBuildingsKey = buildingsKey;
-    stylized3D.setCityBuildings(scene.buildings, focus);
+    stylized3D.setCityBuildings(scene.buildings, focus, buildingsKey);
   }
   stylized3D.setCityExtras({ elevatedRails: scene.elevatedRails });
 }
@@ -663,22 +825,13 @@ function roadLinesFC(ring: LL[], roads: Model["roads"]): FeatureCollection<LineS
   };
 }
 
-// ---------- site loading: tiles around the view, nearest first, a few loads at a time ----------
-// The render area is the view plus one screen on each side. Tiles under the plot are always kept.
+// ---------- site loading: tiles within the 600 m render radius around the view, nearest first ----------
 function viewTileIds(): TileId[] {
-  let box: BBox;
-  if (mapReady) {
-    const b = map.getBounds();
-    const w = b.getWest(), e = b.getEast(), s = b.getSouth(), n = b.getNorth();
-    const dw = e - w, dh = n - s;
-    box = { south: s - dh, north: n + dh, west: w - dw, east: e + dw };
-  } else {
-    box = bboxAround([CENTER], 500);
-  }
+  const focus = viewFocusCenter();
+  const box = bboxAround([focus], RENDER_RADIUS_M);
   const lo = tileOf(TILE_GRID, { lon: box.west, lat: box.south });
   const hi = tileOf(TILE_GRID, { lon: box.east, lat: box.north });
-  const centerLL = mapReady ? map.getCenter() : null;
-  const mid = tileOf(TILE_GRID, centerLL ? { lon: centerLL.lng, lat: centerLL.lat } : { lon: (box.west + box.east) / 2, lat: (box.south + box.north) / 2 });
+  const mid = tileOf(TILE_GRID, focus);
   // Radial order from the screen midpoint, so the load queue fills the middle of the screen first.
   // The plot's own tiles are always kept, but sorted by the same distance, not put at the front.
   const plotKeys = new Set<string>();
@@ -703,8 +856,8 @@ function bakedFor(t: TileId): SiteData | null {
   let d = bakedTiles.get(k);
   if (!d) {
     d = clipToBox(bakedSite, tileBox(TILE_GRID, t));
-    bakedTiles.set(k, d);
   }
+  lruSet(bakedTiles, k, d, TILE_MEMORY_CAP);
   return d;
 }
 
@@ -748,14 +901,20 @@ function updateSiteStatus() {
     : "Loading offline Bangkok tiles…";
 }
 
+function updateSiteStatusDom() {
+  const statusEl = document.getElementById("site-status-text");
+  if (statusEl && statusEl.textContent !== siteStatus) statusEl.textContent = siteStatus;
+  const exportBtn = document.getElementById("export-site") as HTMLButtonElement | null;
+  if (exportBtn) exportBtn.disabled = renderedTiles().length === 0;
+}
+
 // Recompute the wanted tiles for the current view using local offline Bangkok data (zero network API calls).
 function ensureTiles() {
   wantedTiles = viewTileIds();
   wantedKeys = new Set(wantedTiles.map(tileKey));
-  for (const k of [...bakedTiles.keys()]) if (!wantedKeys.has(k)) bakedTiles.delete(k);
   updateSiteStatus();
   renderCityContext();
-  renderPanel();
+  updateSiteStatusDom();
 }
 
 // ---------- the single update path: every input change runs this ----------
@@ -770,11 +929,10 @@ function render() {
     designs = gen.designs;
     recomputeMs = performance.now() - t0;
     const envGeo = envelopeFC(envResult);
-    setData("envelope", envGeo);
+    // Envelope and Design are rendered exclusively by Three.js (stylized-3d); avoid duplicate MapLibre uploads.
     stylized3D.setEnvelope(envGeo);
     const selected = showDesign === "envelope" ? undefined : designs.find((x) => x.id === showDesign);
     const designScene = buildDesignScene(selected, ring);
-    setData("design", designScene.extrusions);
     stylized3D.setDesign(designScene.extrusions);
     setData("plot-trees", designScene.plotTrees);
     setData("plot", { type: "FeatureCollection", features: [{ type: "Feature", properties: {}, geometry: { type: "Polygon", coordinates: [polyCoords(ring)] } }] });
@@ -784,8 +942,6 @@ function render() {
     envResult = null;
     designs = [];
     recomputeMs = 0;
-    setData("envelope", empty());
-    setData("design", empty());
     stylized3D.setEnvelope(empty());
     stylized3D.setDesign(empty());
     setData("plot-trees", empty());
@@ -802,14 +958,14 @@ function render() {
 }
 
 // ---------- ultra-minimalistic studio panel ----------
-const designHtml = (d: Design) => `
+const designHtml = (d: Design, isOpen: boolean) => `
   <div class="design ${d.pass ? "pass" : "fail"}">
     <div class="design-top">
       <span class="design-name">${d.id} · ${d.name}</span>
       <span class="verdict">${d.pass ? "PASS" : "FAIL"}</span>
     </div>
     <div class="design-metrics">${d.floors.length}F · ${fmt(d.heightM, 1)}m · ${fmt(d.gfaM2)} m² · FAR ${d.farUsed.toFixed(2)}</div>
-    <details>
+    <details data-acc="design-${d.id}"${isOpen ? " open" : ""}>
       <summary><span>Checklist (${d.checklist.filter((c) => c.pass === true).length}/${d.checklist.filter((c) => c.pass !== null).length})</span><span>▾</span></summary>
       <ul class="checks">${d.checklist
         .map((c) => `<li class="${c.pass === null ? "skip" : c.pass ? "ok" : "bad"}"><strong>${c.rule}</strong> · ${c.pass === null ? "rule off" : c.pass ? "pass" : "FAIL"} (${c.actual})</li>`)
@@ -843,6 +999,11 @@ function renderPanel() {
   const activeEdge = activeEl?.dataset?.edge;
   const activeSelStart = activeEl && activeEdge !== undefined ? activeEl.selectionStart : null;
   const activeSelEnd = activeEl && activeEdge !== undefined ? activeEl.selectionEnd : null;
+  // Preserve open <details> accordions across live panel re-renders.
+  const openDetails = new Set<string>();
+  panel.querySelectorAll<HTMLDetailsElement>("details[data-acc]").forEach((el) => {
+    if (el.open && el.dataset.acc) openDetails.add(el.dataset.acc);
+  });
 
   const v = model.valid;
   const plotLine = v
@@ -881,7 +1042,7 @@ function renderPanel() {
           <button id="show-A" class="${showDesign === "A" ? "on" : ""}">Show A</button>
           <button id="show-B" class="${showDesign === "B" ? "on" : ""}">Show B</button>
         </div>
-        ${designs.map(designHtml).join("")}
+        ${designs.map((d) => designHtml(d, openDetails.has(`design-${d.id}`))).join("")}
       </section>`
     : "";
 
@@ -924,13 +1085,13 @@ function renderPanel() {
         <option value="office"${buildingType === "office" ? " selected" : ""}>Office</option>
       </select>
       <div class="setback-pill">Ground side setback (${buildingType}) = ${fmt(sideSetbackAt(0, buildingType, RULES), 1)} m</div>
-      <details ${v ? "" : "open"}>
+      <details data-acc="rules" ${!v || openDetails.has("rules") ? "open" : ""}>
         <summary><span>Toggle rules (${RULE_IDS.length - disabledRules.size}/${RULE_IDS.length})</span><span>▾</span></summary>
         ${RULE_IDS.map((r) => ruleRow(r)).join("")}
       </details>
     </section>
     <div class="panel-foot">
-      <span>${siteStatus}</span>
+      <span id="site-status-text">${siteStatus}</span>
       <button id="export-site" ${renderedTiles().length ? "" : "disabled"}>Export</button>
     </div>`;
 
@@ -1137,14 +1298,11 @@ map.on("load", () => {
   map.addSource("site-grass", { type: "geojson", data: empty() });
   map.addSource("site-roads", { type: "geojson", data: empty() });
   map.addSource("site-crosswalks", { type: "geojson", data: empty() });
-  map.addSource("site-buildings", { type: "geojson", data: empty() });
   map.addSource("site-trees", { type: "geojson", data: empty() });
   map.addSource("site-props", { type: "geojson", data: empty() });
   map.addSource("site-vehicles", { type: "geojson", data: empty() });
   map.addSource("plot-trees", { type: "geojson", data: empty() });
-  map.addSource("envelope", { type: "geojson", data: empty() });
   map.addSource("plot", { type: "geojson", data: empty() });
-  map.addSource("design", { type: "geojson", data: empty() });
   map.addSource("road-lines", { type: "geojson", data: empty() });
   map.addSource("plot-points", { type: "geojson", data: empty() });
   map.addSource("plot-center-handle", { type: "geojson", data: empty() });
@@ -1213,20 +1371,7 @@ map.on("load", () => {
   map.addLayer({ id: "plot-line", type: "line", source: "plot", paint: { "line-color": "#c0392b", "line-width": 2.2 } });
   map.addLayer({ id: "road-lines", type: "line", source: "road-lines", paint: { "line-color": "#e67e22", "line-width": 5 } });
 
-  // 4. Surrounding city buildings (rendered by Three.js stylized-3d layer; keep MapLibre layer hidden as source)
-  map.addLayer({
-    id: "site-buildings", type: "fill-extrusion", source: "site-buildings",
-    layout: { visibility: "none" },
-    paint: {
-      "fill-extrusion-color": ["get", "color"],
-      "fill-extrusion-height": ["get", "top"],
-      "fill-extrusion-base": ["get", "base"],
-      "fill-extrusion-vertical-gradient": true,
-      "fill-extrusion-opacity": 0.94,
-    },
-  });
-
-  // 5. Polygon 3D low-poly trees (street trees, park trees, and plot courtyard trees)
+  // 4. Polygon 3D low-poly trees (street trees, park trees, and plot courtyard trees)
   map.addLayer({
     id: "site-trees", type: "fill-extrusion", source: "site-trees",
     paint: {
@@ -1258,31 +1403,7 @@ map.on("load", () => {
     },
   });
 
-  // 6. Subject building (Design A / B) and Envelope (rendered by Three.js stylized-3d layer)
-  map.addLayer({
-    id: "design", type: "fill-extrusion", source: "design",
-    layout: { visibility: "none" },
-    paint: {
-      "fill-extrusion-color": ["get", "color"],
-      "fill-extrusion-height": ["get", "top"],
-      "fill-extrusion-base": ["get", "base"],
-      "fill-extrusion-vertical-gradient": true,
-      "fill-extrusion-opacity": 0.95,
-    },
-  });
-  map.addLayer({
-    id: "envelope", type: "fill-extrusion", source: "envelope",
-    layout: { visibility: "none" },
-    paint: {
-      "fill-extrusion-color": "#3b82c4",
-      "fill-extrusion-height": ["get", "top"],
-      "fill-extrusion-base": ["get", "base"],
-      "fill-extrusion-vertical-gradient": true,
-      "fill-extrusion-opacity": 0.42,
-    },
-  });
-
-  // 7. World Gacha-style Three.js custom layer (flat-shaded buildings + EdgesGeometry ink outlines + Day/Dusk/Night)
+  // 5. Three.js custom layer (photoreal PBR city buildings, subject design, frosted envelope, ink outlines, cached shadows)
   map.addLayer(stylized3D.layer);
 
   map.addLayer({
@@ -1306,12 +1427,23 @@ map.on("load", () => {
     if (!mapReady || !map.getLayer("bkk-buildings")) return;
     map.setLayoutProperty("bkk-buildings", "visibility", map.getZoom() >= VECTOR_DETAIL_ZOOM ? "none" : "visible");
   });
+  let sourceDataRaf: number | null = null;
+  let lastSourceBldgCount = -1;
   map.on("sourcedata", (e) => {
-    if (e.sourceId === "openfreemap" && e.isSourceLoaded) {
+    if (e.sourceId !== "openfreemap" || !e.isSourceLoaded || sourceDataRaf !== null) return;
+    sourceDataRaf = requestAnimationFrame(() => {
+      sourceDataRaf = null;
+      if (!mapReady || dragIndex !== null || draggingPlot) return;
+      const bldgCount = map.getZoom() >= VECTOR_DETAIL_ZOOM
+        ? map.querySourceFeatures("openfreemap", { sourceLayer: "building" }).length
+        : 0;
+      if (bldgCount === lastSourceBldgCount) return;
+      lastSourceBldgCount = bldgCount;
+      vectorSceneCache.clear();
       cityKey = "";
       renderCityContext();
-      renderPanel();
-    }
+      updateSiteStatusDom();
+    });
   });
   render();
   startTrafficLoop();
@@ -1432,16 +1564,22 @@ const startPlotDrag = (e: MapMouseEvent) => {
 map.on("mousedown", "plot-center-handle", startPlotDrag);
 map.on("mousedown", "plot-fill", startPlotDrag);
 
-map.on("mousemove", (e) => {
+let dragMoveRaf: number | null = null;
+let pendingDragLL: LL | null = null;
+function flushDragMove() {
+  dragMoveRaf = null;
+  const ll = pendingDragLL;
+  if (!ll) return;
+  pendingDragLL = null;
   if (dragIndex !== null) {
     const prev = model.valid?.ring.length ?? 0;
-    model = moveVertex(model, dragIndex, { lon: e.lngLat.lng, lat: e.lngLat.lat });
+    model = moveVertex(model, dragIndex, ll);
     if ((model.valid?.ring.length ?? 0) !== prev) prefillSource = {};
     render();
     return;
   }
   if (draggingPlot && plotDragLastUtm) {
-    const cur = lonLatToUtm47N({ lon: e.lngLat.lng, lat: e.lngLat.lat });
+    const cur = lonLatToUtm47N(ll);
     const dx = cur.x - plotDragLastUtm.x;
     const dy = cur.y - plotDragLastUtm.y;
     if (Math.abs(dx) > 0.05 || Math.abs(dy) > 0.05) {
@@ -1450,9 +1588,23 @@ map.on("mousemove", (e) => {
       render();
     }
   }
+}
+
+map.on("mousemove", (e) => {
+  if (dragIndex === null && !(draggingPlot && plotDragLastUtm)) return;
+  pendingDragLL = { lon: e.lngLat.lng, lat: e.lngLat.lat };
+  if (IS_TEST) {
+    flushDragMove();
+  } else if (dragMoveRaf === null) {
+    dragMoveRaf = requestAnimationFrame(flushDragMove);
+  }
 });
 const endPlotOrVertexDrag = () => {
   if (dragIndex === null && !draggingPlot) return;
+  if (dragMoveRaf !== null) {
+    cancelAnimationFrame(dragMoveRaf);
+    flushDragMove();
+  }
   dragIndex = null;
   draggingPlot = false;
   plotDragLastUtm = null;
@@ -1471,6 +1623,6 @@ loadFallbackSite().then((baked) => {
   bakedTiles.clear();
   siteStatus = `${baked.buildings.length} real buildings (offline Bangkok OSM).`;
   renderCityContext();
-  renderPanel();
+  updateSiteStatusDom();
 });
 renderPanel();

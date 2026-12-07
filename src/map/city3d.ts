@@ -474,13 +474,6 @@ function normalizeOsmColor(raw: string | null | undefined): string | null {
 
 // Build real Bangkok OSM buildings preserving exact footprints, true heights (including 100m+ Sukhumvit towers),
 // building:part min_height overhangs, and OSM colours. Skips buildings overlapping the user's drawn plot.
-// Distance from point p to segment ab in local metres.
-function distToSeg(p: Pt, a: Pt, b: Pt): number {
-  const dx = b.x - a.x, dy = b.y - a.y;
-  const len2 = dx * dx + dy * dy;
-  const t = len2 === 0 ? 0 : Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2));
-  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
-}
 
 // K01 sky plane per context building: height ≤ SKY_PLANE_RATIO × (W + d), with W the nearest road's width and
 // d the distance from the building face nearest that road to the road edge. Computed once per site (plot-independent).
@@ -488,24 +481,51 @@ const skyCapCache = new WeakMap<SiteData, Map<Building, number>>();
 function skyPlaneCapsFor(site: SiteData): Map<Building, number> {
   const cached = skyCapCache.get(site);
   if (cached) return cached;
-  const roadLines = site.roads.map((r) => ({ pts: r.coords.map(lonLatToUtm47N), w: r.widthM ?? DEFAULT_ROAD_WIDTH_M }));
+  const roadLines = site.roads.map((r) => {
+    const pts = r.coords.map(lonLatToUtm47N);
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const p of pts) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    return { pts, w: r.widthM ?? DEFAULT_ROAD_WIDTH_M, minX, maxX, minY, maxY };
+  });
   const caps = new Map<Building, number>();
   for (const b of site.buildings) {
     if (b.coords.length < 3) continue;
     // Measure from the building face nearest the road (its vertices), not its centre.
     const corners = b.coords.map(lonLatToUtm47N);
-    let best = Infinity;
+    let bMinX = Infinity, bMaxX = -Infinity, bMinY = Infinity, bMaxY = -Infinity;
+    for (const c of corners) {
+      if (c.x < bMinX) bMinX = c.x;
+      if (c.x > bMaxX) bMaxX = c.x;
+      if (c.y < bMinY) bMinY = c.y;
+      if (c.y > bMaxY) bMaxY = c.y;
+    }
+    let bestSq = Infinity;
+    let bestDist = Infinity;
     let bestW = DEFAULT_ROAD_WIDTH_M;
     for (const r of roadLines) {
+      // Exact lower-bound AABB distance check: skip roads guaranteed farther than current best.
+      const dxBox = bMaxX < r.minX ? r.minX - bMaxX : r.maxX < bMinX ? bMinX - r.maxX : 0;
+      const dyBox = bMaxY < r.minY ? r.minY - bMaxY : r.maxY < bMinY ? bMinY - r.maxY : 0;
+      if (dxBox * dxBox + dyBox * dyBox >= bestSq) continue;
       for (let i = 0; i + 1 < r.pts.length; i++) {
+        const a = r.pts[i], bPt = r.pts[i + 1];
         for (const c of corners) {
-          const d = distToSeg(c, r.pts[i], r.pts[i + 1]);
-          if (d < best) { best = d; bestW = r.w; }
+          const dSq = distToSegmentSq(c, a, bPt);
+          if (dSq < bestSq) {
+            bestSq = dSq;
+            bestDist = Math.sqrt(dSq);
+            bestW = r.w;
+          }
         }
       }
     }
-    if (Number.isFinite(best)) {
-      const d = Math.max(0, best - bestW / 2);
+    if (Number.isFinite(bestDist)) {
+      const d = Math.max(0, bestDist - bestW / 2);
       caps.set(b, RULES.SKY_PLANE_RATIO * (bestW + d));
     }
   }

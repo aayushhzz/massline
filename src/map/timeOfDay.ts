@@ -22,7 +22,7 @@ export const CINEMATIC_PRESETS: CinematicTimePreset[] = [
   { id: "night", label: "Night", shortLabel: "Night", minutes: 21 * 60 + 30 },
 ];
 
-export const DEFAULT_SIM_MINUTES = 17 * 60 + 28; // 17:28 — warm golden hour moving into sunset
+export const DEFAULT_SIM_MINUTES = 21 * 60 + 30; // 21:30 — Bangkok night skyline
 
 export interface RGB {
   r: number; // 0..1

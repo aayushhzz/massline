@@ -9,6 +9,7 @@ import {
   ringToLocalEN,
   TIME_PRESETS,
 } from "./stylized3d";
+import { buildPhotorealCityLOD } from "./archGeometry";
 
 const CENTER = { lon: 100.561, lat: 13.738 };
 
@@ -96,5 +97,39 @@ describe("stylized3d geometry & presets", () => {
 
     expect(Object.keys(TIME_PRESETS)).toEqual(["day", "dusk", "night"]);
     expect(TIME_PRESETS.night.designEmissiveIntensity).toBeGreaterThan(TIME_PRESETS.day.designEmissiveIntensity);
+  });
+
+  it("builds photoreal city big/small LOD buckets and foreground ink outlines in one pass", () => {
+    const origin = makeLocalOrigin(CENTER);
+    const fc: FeatureCollection = {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: { base: 0, top: 32, color: "#2d5d72" },
+          geometry: { type: "Polygon", coordinates: [boxRing(CENTER.lon, CENTER.lat, 0.0002, 0.0002)] },
+        },
+        {
+          type: "Feature",
+          properties: { base: 0, top: 8, color: "#e2d5be" },
+          geometry: { type: "Polygon", coordinates: [boxRing(CENTER.lon + 0.0003, CENTER.lat, 0.00015, 0.00015)] },
+        },
+      ],
+    };
+
+    const lod = buildPhotorealCityLOD(fc, origin, { x: 0, y: 0 }, 500, 15);
+    expect(lod.big.featureCount).toBe(1);
+    expect(lod.small.featureCount).toBe(1);
+    expect(lod.big.buckets.glass).not.toBeNull();
+    expect(lod.small.buckets.masonry).not.toBeNull();
+    expect(lod.bigLines).not.toBeNull();
+    expect(lod.smallLines).not.toBeNull();
+    expect(lod.bigLines!.attributes.position.count).toBeGreaterThan(0);
+    expect(lod.smallLines!.attributes.position.count).toBeGreaterThan(0);
+
+    for (const g of Object.values(lod.big.buckets)) g?.dispose();
+    for (const g of Object.values(lod.small.buckets)) g?.dispose();
+    lod.bigLines?.dispose();
+    lod.smallLines?.dispose();
   });
 });

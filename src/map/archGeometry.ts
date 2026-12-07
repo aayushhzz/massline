@@ -13,6 +13,13 @@ export interface MultiBucketGeometry {
   featureCount: number;
 }
 
+export interface PhotorealCityLOD {
+  big: MultiBucketGeometry;
+  small: MultiBucketGeometry;
+  bigLines: THREE.BufferGeometry | null;
+  smallLines: THREE.BufferGeometry | null;
+}
+
 function hash2(x: number, y: number, seed = 0): number {
   const s = Math.sin(x * 12.9898 + y * 78.233 + seed * 37.719) * 43758.5453;
   return s - Math.floor(s);
@@ -223,6 +230,76 @@ function insetSimple(pts: { x: number; y: number }[], insetM: number): { x: numb
   return pts.map((p) => ({ x: c.x + (p.x - c.x) * factor, y: c.y + (p.y - c.y) * factor }));
 }
 
+// Push crisp architectural outline segments (roof rim + vertical corners) directly from an extruded ring,
+// avoiding the expensive THREE.ExtrudeGeometry + EdgesGeometry double-extrusion pass.
+function pushRingEdges(
+  linePos: number[],
+  ringEN: { x: number; y: number }[],
+  y0: number,
+  y1: number,
+  cosThreshold = 0.93969, // cos(20 deg)
+) {
+  const n = ringEN.length;
+  if (n < 3) return;
+  for (let i = 0; i < n; i++) {
+    const pPrev = ringEN[(i + n - 1) % n];
+    const p0 = ringEN[i];
+    const p1 = ringEN[(i + 1) % n];
+    const x0 = p0.x, z0 = -p0.y;
+    const x1 = p1.x, z1 = -p1.y;
+
+    // Top perimeter edge
+    linePos.push(x0, y1, z0, x1, y1, z1);
+    // Base perimeter edge (skip flush ground plinths)
+    if (y0 > 0.35) linePos.push(x0, y0, z0, x1, y0, z1);
+
+    // Vertical corner edge only where adjacent wall angle exceeds threshold
+    const ax = p0.x - pPrev.x, ay = p0.y - pPrev.y;
+    const bx = p1.x - p0.x, by = p1.y - p0.y;
+    const la = Math.hypot(ax, ay);
+    const lb = Math.hypot(bx, by);
+    if (la > 1e-4 && lb > 1e-4) {
+      const cosA = (ax * bx + ay * by) / (la * lb);
+      if (cosA < cosThreshold) {
+        linePos.push(x0, y0, z0, x0, y1, z0);
+      }
+    }
+  }
+}
+
+function buildLineBufferGeometry(linePos: number[]): THREE.BufferGeometry | null {
+  if (linePos.length === 0) return null;
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(linePos, 3));
+  return g;
+}
+
+function makeBucketBuilders(): Record<ArchMaterialBucket, GeomBuilder> {
+  return {
+    glass: makeBuilder(),
+    concrete: makeBuilder(),
+    masonry: makeBuilder(),
+    storefront: makeBuilder(),
+    roof: makeBuilder(),
+    mech: makeBuilder(),
+    trim: makeBuilder(),
+  };
+}
+
+function finalizeBuckets(builders: Record<ArchMaterialBucket, GeomBuilder>): Record<ArchMaterialBucket, THREE.BufferGeometry | null> {
+  return {
+    glass: buildBufferGeometry(builders.glass),
+    concrete: buildBufferGeometry(builders.concrete),
+    masonry: buildBufferGeometry(builders.masonry),
+    storefront: buildBufferGeometry(builders.storefront),
+    roof: buildBufferGeometry(builders.roof),
+    mech: buildBufferGeometry(builders.mech),
+    trim: buildBufferGeometry(builders.trim),
+  };
+}
+
+const _classifyTint = new THREE.Color(1, 1, 1);
+
 // Classify a building feature from city3d.ts into a photorealistic PBR material bucket + realistic muted tint.
 function classifyCityFeature(
   hex: string | undefined,
@@ -234,7 +311,7 @@ function classifyCityFeature(
   const h = (hex ?? "").toLowerCase();
   const s1 = hash2(Math.round(cx * 0.1), Math.round(cy * 0.1), 3);
   const s2 = hash2(Math.round(cx * 0.1), Math.round(cy * 0.1), 11);
-  const tint = new THREE.Color(1, 1, 1);
+  const tint = _classifyTint.setRGB(1, 1, 1);
 
   // Lot plinths (base=0, top<=0.35) -> concrete paving trim
   if (top <= 0.4) {
@@ -316,33 +393,31 @@ function classifyCityFeature(
 }
 
 /**
- * Build photorealistic multi-material architectural geometry for city buildings,
- * complete with metric facade UVs, concrete roofs, parapet walls, and rooftop HVAC equipment.
+ * Single-pass photorealistic city geometry builder split into big (>= farMinHeightM) and small (< farMinHeightM)
+ * LOD groups plus direct ink-outline line geometries, so buildings are projected and built exactly once.
  */
-export function buildPhotorealCityGeometry(
+export function buildPhotorealCityLOD(
   fc: FeatureCollection,
   origin: LocalOrigin,
   focusEN: { x: number; y: number },
   detailRadiusM = 280,
-): MultiBucketGeometry {
-  const builders: Record<ArchMaterialBucket, GeomBuilder> = {
-    glass: makeBuilder(),
-    concrete: makeBuilder(),
-    masonry: makeBuilder(),
-    storefront: makeBuilder(),
-    roof: makeBuilder(),
-    mech: makeBuilder(),
-    trim: makeBuilder(),
-  };
+  farMinHeightM = 15,
+): PhotorealCityLOD {
+  const bigBuilders = makeBucketBuilders();
+  const smallBuilders = makeBucketBuilders();
+  const bigLinePos: number[] = [];
+  const smallLinePos: number[] = [];
 
   const roofTint = new THREE.Color(0.92, 0.91, 0.89);
   const parapetTint = new THREE.Color(0.84, 0.83, 0.80);
   const mechTint = new THREE.Color(0.72, 0.74, 0.76);
   const hvacTint = new THREE.Color(0.62, 0.65, 0.68);
-  let featureCount = 0;
+  let bigCount = 0;
+  let smallCount = 0;
+  const detailRadSq = detailRadiusM * detailRadiusM;
 
   // Track highest roof per approximate building cluster so we add parapets & HVAC only on actual rooftops.
-  const highestByCell = new Map<string, { top: number; outer: { x: number; y: number }[]; cx: number; cy: number }>();
+  const highestByCell = new Map<string, { top: number; outer: { x: number; y: number }[]; cx: number; cy: number; isBig: boolean }>();
 
   for (const f of fc.features as Feature<Polygon>[]) {
     if (!f.geometry || f.geometry.type !== "Polygon") continue;
@@ -362,7 +437,18 @@ export function buildPhotorealCityGeometry(
       if (hr.length >= 3) holes.push(ensureCW(hr));
     }
 
+    const isBig = top >= farMinHeightM;
+    const builders = isBig ? bigBuilders : smallBuilders;
+    const linePos = isBig ? bigLinePos : smallLinePos;
+
     const c = ringCentroid(outer);
+    const dx = c.x - focusEN.x;
+    const dy = c.y - focusEN.y;
+    const inFg = dx * dx + dy * dy <= detailRadSq;
+    if (inFg) {
+      pushRingEdges(linePos, outer, base, top);
+    }
+
     const cls = classifyCityFeature(props.color, base, top, c.x, c.y);
 
     // Deterministic per-building UV offset (quantized to whole bays / whole floors so alignment stays crisp!)
@@ -385,20 +471,22 @@ export function buildPhotorealCityGeometry(
       const key = `${Math.round(c.x / 10)},${Math.round(c.y / 10)}`;
       const prev = highestByCell.get(key);
       if (!prev || top > prev.top) {
-        highestByCell.set(key, { top, outer, cx: c.x, cy: c.y });
+        highestByCell.set(key, { top, outer, cx: c.x, cy: c.y, isBig });
       }
     }
 
-    featureCount++;
+    if (isBig) bigCount++;
+    else smallCount++;
   }
 
   // Add realistic architectural roof parapets & rooftop HVAC / water-tank details on foreground/mid-ground roofs
-  const detailRadSq = detailRadiusM * detailRadiusM;
+  const roofDetailRadSq = detailRadSq;
   for (const roof of highestByCell.values()) {
     const dx = roof.cx - focusEN.x;
     const dy = roof.cy - focusEN.y;
-    if (dx * dx + dy * dy > detailRadSq) continue;
+    if (dx * dx + dy * dy > roofDetailRadSq) continue;
 
+    const builders = roof.isBig ? bigBuilders : smallBuilders;
     const inner = insetSimple(roof.outer, 0.42);
     if (inner) {
       const pTop = roof.top + 0.72;
@@ -431,17 +519,28 @@ export function buildPhotorealCityGeometry(
   }
 
   return {
-    buckets: {
-      glass: buildBufferGeometry(builders.glass),
-      concrete: buildBufferGeometry(builders.concrete),
-      masonry: buildBufferGeometry(builders.masonry),
-      storefront: buildBufferGeometry(builders.storefront),
-      roof: buildBufferGeometry(builders.roof),
-      mech: buildBufferGeometry(builders.mech),
-      trim: buildBufferGeometry(builders.trim),
-    },
-    featureCount,
+    big: { buckets: finalizeBuckets(bigBuilders), featureCount: bigCount },
+    small: { buckets: finalizeBuckets(smallBuilders), featureCount: smallCount },
+    bigLines: buildLineBufferGeometry(bigLinePos),
+    smallLines: buildLineBufferGeometry(smallLinePos),
   };
+}
+
+/**
+ * Build photorealistic multi-material architectural geometry for city buildings,
+ * complete with metric facade UVs, concrete roofs, parapet walls, and rooftop HVAC equipment.
+ */
+export function buildPhotorealCityGeometry(
+  fc: FeatureCollection,
+  origin: LocalOrigin,
+  focusEN: { x: number; y: number },
+  detailRadiusM = 280,
+): MultiBucketGeometry {
+  const lod = buildPhotorealCityLOD(fc, origin, focusEN, detailRadiusM, 0);
+  lod.bigLines?.dispose();
+  lod.smallLines?.dispose();
+  for (const g of Object.values(lod.small.buckets)) g?.dispose();
+  return lod.big;
 }
 
 /**
