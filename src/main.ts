@@ -51,11 +51,14 @@ let recomputeMs = 0;
 // Site context is loaded per tile on a fixed grid around CENTER. Only tiles near the view stay loaded.
 const TILE_GRID = tileGrid(CENTER);
 const TILE_CAP = 36; // most tiles kept at once, nearest the view first
-const LOAD_CONCURRENCY = 8; // shortcut: Overpass is rate limited; 429s would mean lowering this
+const LOAD_CONCURRENCY = 8; // queries in flight at once; shortcut: Overpass is rate limited, 429s would mean lowering this
+const BATCH_TILES = 9; // tiles per query (a 3 x 3 block), so a view costs a few requests instead of one per tile
 const liveTiles = new Map<string, SiteData>();
 const failedTiles = new Set<string>();
-// Loads in flight, each with its own cancel controller. A load whose tile leaves the view is cancelled.
-const inFlight = new Map<string, AbortController>();
+// Queries in flight. Each covers a block of tiles and is cancelled only when none of its tiles is still on screen.
+type LoadBatch = { ctl: AbortController; tiles: TileId[] };
+const activeBatches = new Set<LoadBatch>();
+const inFlight = new Set<string>();
 const loadQueue: TileId[] = [];
 let wantedTiles: TileId[] = [];
 let wantedKeys = new Set<string>();
@@ -603,38 +606,64 @@ function updateSiteStatus() {
 }
 
 function pumpLoads() {
-  while (inFlight.size < LOAD_CONCURRENCY && loadQueue.length) {
-    const t = loadQueue.shift()!;
-    const k = tileKey(t);
-    if (!wantedKeys.has(k) || liveTiles.has(k) || inFlight.has(k)) continue;
-    const ctl = new AbortController();
-    inFlight.set(k, ctl);
-    loadSite(tileBox(TILE_GRID, t), { fetch: globalThis.fetch, signal: ctl.signal })
-      .then((res) => {
-        // Clip here: a tile keeps the elements whose centre lies in it, so neighbours never duplicate one.
-        if (!ctl.signal.aborted && wantedKeys.has(k)) liveTiles.set(k, clipToBox(res.data, tileBox(TILE_GRID, t)));
-      })
-      .catch(() => {
-        if (!ctl.signal.aborted) failedTiles.add(k);
-      })
-      .finally(() => {
-        inFlight.delete(k);
-        pumpLoads();
-        updateSiteStatus();
-        renderCityContext();
-        renderPanel();
-      });
+  while (activeBatches.size < LOAD_CONCURRENCY && loadQueue.length) {
+    const tiles: TileId[] = [];
+    while (loadQueue.length && tiles.length < BATCH_TILES) {
+      const t = loadQueue.shift()!;
+      const k = tileKey(t);
+      if (wantedKeys.has(k) && !liveTiles.has(k) && !inFlight.has(k)) tiles.push(t);
+    }
+    if (!tiles.length) break;
+    startBatch(tiles);
   }
 }
 
-// Recompute the wanted tiles for the current view. Cancel loads for tiles that left it, then queue only the missing
-// tiles, nearest first. Loads for tiles still on screen keep running.
+function startBatch(tiles: TileId[]) {
+  const ctl = new AbortController();
+  const batch: LoadBatch = { ctl, tiles };
+  activeBatches.add(batch);
+  for (const t of tiles) inFlight.add(tileKey(t));
+  // Bounding box of the batch, from tile indices (exact, no float edge cases).
+  const iMin = Math.min(...tiles.map((t) => t.i)), iMax = Math.max(...tiles.map((t) => t.i));
+  const jMin = Math.min(...tiles.map((t) => t.j)), jMax = Math.max(...tiles.map((t) => t.j));
+  const south = tileBox(TILE_GRID, { i: iMin, j: jMin }).south;
+  const west = tileBox(TILE_GRID, { i: iMin, j: jMin }).west;
+  const north = tileBox(TILE_GRID, { i: iMax, j: jMax }).north;
+  const east = tileBox(TILE_GRID, { i: iMax, j: jMax }).east;
+  loadSite({ south, north, west, east }, { fetch: globalThis.fetch, signal: ctl.signal })
+    .then((res) => {
+      if (ctl.signal.aborted) return;
+      // Every wanted tile in the block gets its own share, not only the ones that asked.
+      for (let i = iMin; i <= iMax; i++) {
+        for (let j = jMin; j <= jMax; j++) {
+          const t = { i, j };
+          const k = tileKey(t);
+          // Clip here: a tile keeps the elements whose centre lies in it, so neighbours never duplicate one.
+          if (wantedKeys.has(k) && !liveTiles.has(k)) liveTiles.set(k, clipToBox(res.data, tileBox(TILE_GRID, t)));
+        }
+      }
+    })
+    .catch(() => {
+      if (!ctl.signal.aborted) for (const t of tiles) failedTiles.add(tileKey(t));
+    })
+    .finally(() => {
+      for (const t of tiles) inFlight.delete(tileKey(t));
+      activeBatches.delete(batch);
+      pumpLoads();
+      updateSiteStatus();
+      renderCityContext();
+      renderPanel();
+    });
+}
+
+// Recompute the wanted tiles for the current view. Cancel batches whose tiles all left the view, then queue only the
+// missing tiles, nearest first. Batches still needed keep running.
 function ensureTiles() {
   wantedTiles = viewTileIds();
   wantedKeys = new Set(wantedTiles.map(tileKey));
   for (const k of [...liveTiles.keys()]) if (!wantedKeys.has(k)) liveTiles.delete(k);
   for (const k of [...bakedTiles.keys()]) if (!wantedKeys.has(k)) bakedTiles.delete(k);
-  for (const [k, ctl] of inFlight) if (!wantedKeys.has(k)) ctl.abort();
+  for (const b of activeBatches) if (!b.tiles.some((t) => wantedKeys.has(tileKey(t)))) b.ctl.abort();
   loadQueue.length = 0;
   for (const t of wantedTiles) {
     const k = tileKey(t);
