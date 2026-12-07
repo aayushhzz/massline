@@ -205,6 +205,7 @@ describe("city3d polygon 3D scene", () => {
           { x: c.x - 50, y: c.y - 80 },
           { x: c.x - 50, y: c.y - 50 },
           { x: c.x - 80, y: c.y - 50 },
+          { x: c.x - 80, y: c.y - 80 }, // closed ring, as Overpass returns closed water areas
         ].map(utm47NToLonLat),
         name: "Park Pond",
       }],
