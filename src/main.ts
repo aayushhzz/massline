@@ -54,6 +54,7 @@ const TILE_CAP = 36; // most tiles kept at once, nearest the view first
 const LOAD_CONCURRENCY = 12; // queries in flight at once; shortcut: Overpass is rate limited, 429s would mean lowering this
 const BATCH_TILES = 9; // tiles per query (a 3 x 3 block), so a view costs a few requests instead of one per tile
 const liveTiles = new Map<string, SiteData>();
+const tileSource = new Map<string, string>(); // where each loaded tile's data came from
 const failedTiles = new Set<string>();
 // Queries in flight. Each covers a block of tiles and is cancelled only when none of its tiles is still on screen.
 type LoadBatch = { ctl: AbortController; tiles: TileId[] };
@@ -602,7 +603,10 @@ function updateSiteStatus() {
     roads += d.roads.length;
   }
   const pending = loadQueue.length + inFlight.size;
-  siteStatus = `${buildings} buildings, ${roads} roads in ${loaded}/${wantedKeys.size} tiles${pending ? ` (loading ${pending})` : ""}${failedTiles.size ? `, ${failedTiles.size} failed` : ""}.`;
+  const by: Record<string, number> = {};
+  for (const k of wantedKeys) { const src = tileSource.get(k); if (src) by[src] = (by[src] ?? 0) + 1; }
+  const srcText = Object.entries(by).map(([src, n]) => `${n} ${src}`).join(", ");
+  siteStatus = `${buildings} buildings, ${roads} roads in ${loaded}/${wantedKeys.size} tiles${srcText ? ` [${srcText}]` : ""}${pending ? ` (loading ${pending})` : ""}${failedTiles.size ? `, ${failedTiles.size} failed` : ""}.`;
 }
 
 function pumpLoads() {
@@ -639,7 +643,10 @@ function startBatch(tiles: TileId[]) {
           const t = { i, j };
           const k = tileKey(t);
           // Clip here: a tile keeps the elements whose centre lies in it, so neighbours never duplicate one.
-          if (wantedKeys.has(k) && !liveTiles.has(k)) liveTiles.set(k, clipToBox(res.data, tileBox(TILE_GRID, t)));
+          if (wantedKeys.has(k) && !liveTiles.has(k)) {
+            liveTiles.set(k, clipToBox(res.data, tileBox(TILE_GRID, t)));
+            tileSource.set(k, res.source);
+          }
         }
       }
     })
@@ -661,7 +668,7 @@ function startBatch(tiles: TileId[]) {
 function ensureTiles() {
   wantedTiles = viewTileIds();
   wantedKeys = new Set(wantedTiles.map(tileKey));
-  for (const k of [...liveTiles.keys()]) if (!wantedKeys.has(k)) liveTiles.delete(k);
+  for (const k of [...liveTiles.keys()]) if (!wantedKeys.has(k)) { liveTiles.delete(k); tileSource.delete(k); }
   for (const k of [...bakedTiles.keys()]) if (!wantedKeys.has(k)) bakedTiles.delete(k);
   for (const b of activeBatches) if (!b.tiles.some((t) => wantedKeys.has(tileKey(t)))) b.ctl.abort();
   loadQueue.length = 0;
