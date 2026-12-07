@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { RULES } from "../rules/table";
 import { type Pt } from "../geometry/areas";
-import { envelope, type RoadEdge, type AssumedRules } from "../envelope/envelope";
+import { envelope, type RoadEdge } from "../envelope/envelope";
 import { generateDesigns } from "./designs";
 
 // A6 on the example plot: 36 m × 28 m (1,008 m²), road on edge 0 (the bottom edge) at 12 m, condo.

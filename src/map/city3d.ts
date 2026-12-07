@@ -20,7 +20,6 @@ import type { LL } from "../state/model";
 const GLASS_TOWER_COLORS = ["#426c82", "#3a6178", "#4e7a8f", "#45687d"];
 const BRICK_BUILDING_COLORS = ["#c77a63", "#b86a55", "#cf8c72", "#ab6150"];
 const WARM_STUCCO_COLORS = ["#ede5d6", "#e4d8c4", "#f0eae0", "#d9ccb6"];
-const SKYLINE_COLORS = ["#7b8fa3", "#889bad", "#708498", "#93a4b5"];
 const ROOF_DARK = "#3d4350";
 const ROOF_TERRA = "#a65d4b";
 const SLAB_LIGHT = "#ebe6dc";
@@ -659,43 +658,6 @@ function buildRoadFeatures(roads: Road[]): FeatureCollection<LineString> {
       };
     }),
   };
-}
-
-// Distant 360-degree skyline silhouette towers along the horizon (520m - 840m radius),
-// capped by the same HEIGHT_CAP_M (80 m) and stepped at HIGH_RISE_HEIGHT_M (23 m) when active.
-function buildHorizonSkyline(centerPt: Pt, disabledRules: ReadonlySet<RuleId>): Feature<Polygon>[] {
-  const features: Feature<Polygon>[] = [];
-  const count = 40;
-  const maxH = disabledRules.has("HEIGHT_CAP") ? MAX_SEARCH_HEIGHT_M : RULES.HEIGHT_CAP_M;
-  const floorM = RULES.FLOOR_TO_FLOOR_M;
-  for (let i = 0; i < count; i++) {
-    const ang = (i * 2 * Math.PI) / count + hash2D(i, 7.1) * 0.12;
-    const rad = 520 + hash2D(i * 1.9, 3.3) * 300;
-    const cx = centerPt.x + Math.cos(ang) * rad;
-    const cy = centerPt.y + Math.sin(ang) * rad;
-    const w = 26 + hash2D(cx, cy) * 28;
-    const d = 22 + hash2D(cy, cx) * 24;
-    const rawH = 25.6 + Math.floor(hash2D(i * 3.7, rad) * 18) * floorM;
-    const h = Math.min(rawH, maxH);
-    const color = SKYLINE_COLORS[i % SKYLINE_COLORS.length];
-    const body = orientedRect(cx, cy, w, d, ang);
-    const podiumTop = Math.min(h, RULES.HIGH_RISE_HEIGHT_M);
-    features.push({
-      type: "Feature",
-      properties: { base: 0, top: podiumTop, color, mat: "skyline" },
-      geometry: { type: "Polygon", coordinates: [toLLRing(body)] },
-    });
-    if (h > podiumTop) {
-      // High-rise setback step above 23 m (S03 / F05)
-      const upperScale = disabledRules.has("SIDE_REAR_SETBACK") ? 1.0 : 0.72;
-      features.push({
-        type: "Feature",
-        properties: { base: podiumTop, top: h, color: "#657d92", mat: "glass" },
-        geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(body, upperScale))] },
-      });
-    }
-  }
-  return features;
 }
 
 export type TrafficAgent = {
