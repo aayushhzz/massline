@@ -17,10 +17,11 @@ export type Model = {
   valid: { ring: LL[]; areaM2: number } | null; // last valid plot
   error: string | null;
   mode: Mode;
+  zoneOverride: string | null; // manual zone choice; null = automatic from the plot location
 };
 
 export function initModel(): Model {
-  return { draft: [], roads: {}, valid: null, error: null, mode: "draw" };
+  return { draft: [], roads: {}, valid: null, error: null, mode: "draw", zoneOverride: null };
 }
 
 function recheck(m: Model): Model {

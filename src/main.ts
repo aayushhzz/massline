@@ -7,6 +7,7 @@ import maplibreWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
 maplibreConfig.WORKER_URL = maplibreWorkerUrl;
 import type { FeatureCollection, Feature, Polygon, LineString, Point } from "geojson";
 import { RULES } from "./rules/table";
+import { MODELLED_ZONE, setZoneOverride, zonePolygonsFromGeoJSON, zoneStatus, type ZonePolygons } from "./state/zone";
 import { type EnvelopeResult, type BuildingType, type RuleId, roadBaseSetback, sideSetbackAt } from "./envelope/envelope";
 import { setSourceData, type SourceLike } from "./map/source";
 import { buildCityScene, buildDesignScene, buildTrafficFC, type TrafficAgent } from "./map/city3d";
@@ -46,6 +47,24 @@ let mapReady = false;
 
 const $ = (id: string) => document.getElementById(id)!;
 const fmt = (n: number, d = 0) => n.toLocaleString("en", { maximumFractionDigits: d, minimumFractionDigits: d });
+
+// Modelled zone boundary (public/zone-y9.geojson). Approximate: see docs/DECISIONS.md.
+let zonePolygons: ZonePolygons | null = null;
+let zoneBoundaryState: "loading" | "ready" | "failed" = "loading";
+fetch("zone-y9.geojson")
+  .then((r) => {
+    if (!r.ok) throw new Error(String(r.status));
+    return r.json();
+  })
+  .then((fc) => {
+    zonePolygons = zonePolygonsFromGeoJSON(fc);
+    zoneBoundaryState = "ready";
+    render();
+  })
+  .catch(() => {
+    zoneBoundaryState = "failed";
+    render();
+  });
 
 const IS_TEST = typeof navigator !== "undefined" && Boolean(navigator.webdriver);
 const AERIAL_VIEW = { zoom: 15.2, pitch: 48, bearing: -38 };
@@ -414,6 +433,7 @@ function renderPanel() {
   const activeSelEnd = activeEl && activeEdge !== undefined ? activeEl.selectionEnd : null;
 
   const v = model.valid;
+  const zs = zoneStatus(model, zonePolygons);
   const plotLine = v
     ? `Plot ${fmt(v.areaM2)} m², ${v.ring.length} corners.`
     : `Draw at least 3 corners. Area must be 100–50,000 m².`;
@@ -448,7 +468,16 @@ function renderPanel() {
     <section>
       <h2>Plot</h2>
       <p>${plotLine}</p>
-      <p class="small muted">Zone ย.9 (R.9): ที่ดินประเภทที่อยู่อาศัยหนาแน่นมาก (high-density residential land). Scope zone from sources/rules.md. The plot's location inside the zone is not checked yet.</p>
+      <div class="zone">
+        <p class="small">Zone in use: <strong>${zs.zone ?? "none"}</strong>${zs.zone ? " (R.9, ที่ดินประเภทที่อยู่อาศัยหนาแน่นมาก)" : ""}.
+          ${zoneBoundaryState === "loading" ? "Zone boundary loading." : zoneBoundaryState === "failed" ? "Zone boundary could not be loaded." : zs.auto ? "Set from the plot's location." : ""}</p>
+        <label class="row small">Zone override
+          <select id="zone-override">
+            <option value="">Auto (from plot location)</option>
+            <option value="${MODELLED_ZONE}"${model.zoneOverride === MODELLED_ZONE ? " selected" : ""}>${MODELLED_ZONE} (R.9)</option>
+          </select></label>
+        ${zs.outside ? `<p role="status" style="color:#8a4b00;font-weight:600">Outside modelled zone ${MODELLED_ZONE}: the plot's centre is not inside the zone boundary. The rules still run; check the zone before relying on them.</p>` : ""}
+      </div>
       ${err}
       <div class="btns">
         <button id="mode-draw" class="${model.mode === "draw" ? "on" : ""}">Draw corners</button>
@@ -506,6 +535,10 @@ function renderPanel() {
   });
   (document.getElementById("btype") as HTMLSelectElement).onchange = (e) => {
     buildingType = (e.target as HTMLSelectElement).value as BuildingType;
+    render();
+  };
+  (document.getElementById("zone-override") as HTMLSelectElement).onchange = (e) => {
+    model = setZoneOverride(model, (e.target as HTMLSelectElement).value || null);
     render();
   };
   $("show-env").onclick = () => {
