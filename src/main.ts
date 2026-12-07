@@ -3,7 +3,7 @@ import { Map as MaplibreMap, type MapMouseEvent } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import type { FeatureCollection, Feature, Polygon, LineString, Point } from "geojson";
 import { RULES } from "./rules/table";
-import { type EnvelopeResult, type BuildingType, type RuleId } from "./envelope/envelope";
+import { type EnvelopeResult, type BuildingType, type RuleId, roadBaseSetback, sideSetbackAt } from "./envelope/envelope";
 import { setSourceData, type SourceLike } from "./map/source";
 import { generateDesigns, type Design } from "./designs/designs";
 
@@ -235,6 +235,53 @@ const designHtml = (d: Design) => `
       .join("")}</ul>
   </div>`;
 
+// Source row per rule (sources/rules.md). ASSUMED rules say so instead of showing a citation.
+const RULES_MD = "https://github.com/aayushhzz/massline/blob/main/sources/rules.md";
+const RULE_SRC: Record<RuleId, { ids: string; status: string }> = {
+  FAR: { ids: "P01", status: "VERIFIED" },
+  HEIGHT_CAP: { ids: "no VERIFIED row", status: "ASSUMED" },
+  ROAD_SETBACK: { ids: "F02–F05", status: "VERIFIED" },
+  SKY_PLANE: { ids: "K01", status: "VERIFIED" },
+  SIDE_REAR_SETBACK: { ids: "S01–S03", status: "VERIFIED" },
+};
+
+// One rule row: label, value with units, citation link, and the number it gives for this plot.
+function ruleRow(r: RuleId, area: number | undefined, buildingType: BuildingType): string {
+  const src = RULE_SRC[r];
+  let value = "";
+  let number = "";
+  if (r === "FAR") {
+    value = `${RULES.FAR_MAX} : 1`;
+    number = area ? `Max floor area = ${RULES.FAR_MAX} × ${fmt(area)} m² = ${fmt(RULES.FAR_MAX * area)} m²` : "Draw a plot to see the number.";
+  } else if (r === "HEIGHT_CAP") {
+    value = `${RULES.HEIGHT_CAP_M} m`;
+    number = `Max height = ${RULES.HEIGHT_CAP_M} m, ${Math.floor(RULES.HEIGHT_CAP_M / RULES.FLOOR_TO_FLOOR_M)} floors at ${RULES.FLOOR_TO_FLOOR_M} m each`;
+  } else if (r === "ROAD_SETBACK") {
+    value = "6 m (road under 10 m), 0.1 × W (10–20 m), 2 m (over 20 m); 6 m from 23 m height";
+    const roads = roadWidths();
+    number = roads.length
+      ? roads.map((w) => `Road ${fmt(w, 1)} m → setback ${fmt(roadBaseSetback(w, 0, RULES), 1)} m`).join("; ")
+      : "No road edge marked.";
+  } else if (r === "SKY_PLANE") {
+    value = `${RULES.SKY_PLANE_RATIO} × (W + d)`;
+    const roads = roadWidths();
+    number = roads.length ? roads.map((w) => `Road ${fmt(w, 1)} m: slope ${RULES.SKY_PLANE_RATIO} × (${fmt(w, 1)} + d)`).join("; ") : "No road edge marked.";
+  } else {
+    value = `${RULES.SIDE_SETBACK_OPEN_LE9_M} / ${RULES.SIDE_SETBACK_OPEN_9TO23_M} / ${RULES.SIDE_SETBACK_HIGHRISE_M} m`;
+    number = `Ground side setback (${buildingType}) = ${fmt(sideSetbackAt(0, buildingType, RULES), 1)} m`;
+  }
+  const cite = r === "HEIGHT_CAP"
+    ? `<span class="tag">${src.status}</span> ${src.ids}`
+    : `<a href="${RULES_MD}" target="_blank" rel="noopener">${src.ids} (${src.status})</a>`;
+  return `<label class="row"><input type="checkbox" data-rule="${r}" ${disabledRules.has(r) ? "" : "checked"}> <strong>${RULE_LABEL[r]}</strong></label>
+    <p class="small">Value: ${value}. Source: ${cite}.</p>
+    <p class="small muted">${number}</p>`;
+}
+
+function roadWidths(): number[] {
+  return roadsFor(model).map((r) => r.widthM);
+}
+
 function renderPanel() {
   const panel = $("panel");
   const v = model.valid;
@@ -294,10 +341,10 @@ function renderPanel() {
       <label class="row">Building type
         <select id="btype">
           <option value="condo"${buildingType === "condo" ? " selected" : ""}>Condo (open walls, 2 m side)</option>
-          <option value="office"${buildingType === "office" ? " selected" : ""}>Office (solid walls, 1 m side)</option>
+          <option value="office"${buildingType === "office" ? " selected" : ""}>Office (solid walls up to 15 m, 0.5 m side; G8 design call)</option>
         </select>
       </label>
-      ${RULE_IDS.map((r) => `<label class="row"><input type="checkbox" data-rule="${r}" ${disabledRules.has(r) ? "" : "checked"}> ${RULE_LABEL[r]}</label>`).join("")}
+      ${RULE_IDS.map((r) => ruleRow(r, v?.areaM2, buildingType)).join("")}
       <p class="muted small">Unticking a rule removes it from the envelope and both designs.</p>
     </section>
     <section>
