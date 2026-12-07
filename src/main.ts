@@ -51,7 +51,7 @@ let recomputeMs = 0;
 // Site context is loaded per tile on a fixed grid around CENTER. Only tiles near the view stay loaded.
 const TILE_GRID = tileGrid(CENTER);
 const TILE_CAP = 36; // most tiles kept at once, nearest the view first
-const LOAD_CONCURRENCY = 3; // Overpass is rate limited, so load a few tiles at a time
+const LOAD_CONCURRENCY = 8; // shortcut: Overpass is rate limited; 429s would mean lowering this
 const liveTiles = new Map<string, SiteData>();
 const failedTiles = new Set<string>();
 // Loads in flight, each with its own cancel controller. A load whose tile leaves the view is cancelled.

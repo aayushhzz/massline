@@ -5,7 +5,7 @@ export const OVERPASS_URL = "https://overpass-api.de/api/interpreter";
 export const OVERPASS_MIRROR_URL = "https://maps.mail.ru/osm/tools/overpass/api/interpreter";
 export const FALLBACK_URL = "site-fallback.geojson"; // relative to the app base, served from public/
 export const OSM_LEVEL_HEIGHT_M = 3.2; // SPEC §5: levels × 3.2 m when height is missing
-export const OVERPASS_TIMEOUT_MS = 12_000; // client-side limit, below the server's 25 s query timeout
+export const OVERPASS_TIMEOUT_MS = 6_000; // client-side limit, below the server's 25 s query timeout; shortcut: a slow server can need more for a dense tile
 // ASSUMED: used when a building has neither height nor levels. Not an OSM value.
 export const ASSUMED_DEFAULT_LEVELS = 3;
 // ASSUMED: lane width for roads that have lanes but no width tag.
