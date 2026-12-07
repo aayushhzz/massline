@@ -52,9 +52,11 @@ let recomputeMs = 0;
 const TILE_GRID = tileGrid(CENTER);
 const TILE_CAP = 36; // most tiles kept at once, nearest the view first
 const LOAD_CONCURRENCY = 12; // queries in flight at once; shortcut: Overpass is rate limited, 429s would mean lowering this
-const BATCH_TILES = 9; // tiles per query (a 3 x 3 block), so a view costs a few requests instead of one per tile
+const BATCH_TILES = 2; // tiles per query; 9-tile blocks hit Overpass 504s and 20 s timeouts in dense areas (west of the plot)
 const liveTiles = new Map<string, SiteData>();
 const tileSource = new Map<string, string>(); // where each loaded tile's data came from
+const FALLBACK_RETRY_MS = 30_000;
+const fallbackRetryAt = new Map<string, number>(); // a tile that fell back to the offline file is requeued for live loading after this
 const failedTiles = new Set<string>();
 // Queries in flight. Each covers a block of tiles and is cancelled only when none of its tiles is still on screen.
 type LoadBatch = { ctl: AbortController; tiles: TileId[] };
@@ -646,6 +648,10 @@ function startBatch(tiles: TileId[]) {
           if (wantedKeys.has(k) && !liveTiles.has(k)) {
             liveTiles.set(k, clipToBox(res.data, tileBox(TILE_GRID, t)));
             tileSource.set(k, res.source);
+            if (res.source === "fallback") {
+              fallbackRetryAt.set(k, Date.now() + FALLBACK_RETRY_MS);
+              setTimeout(ensureTiles, FALLBACK_RETRY_MS);
+            }
           }
         }
       }
@@ -669,6 +675,8 @@ function ensureTiles() {
   wantedTiles = viewTileIds();
   wantedKeys = new Set(wantedTiles.map(tileKey));
   for (const k of [...liveTiles.keys()]) if (!wantedKeys.has(k)) { liveTiles.delete(k); tileSource.delete(k); }
+  // Tiles that only have the offline file get another live attempt once their retry time has passed.
+  for (const k of wantedKeys) if (tileSource.get(k) === "fallback" && !inFlight.has(k) && Date.now() >= (fallbackRetryAt.get(k) ?? 0)) { liveTiles.delete(k); tileSource.delete(k); }
   for (const k of [...bakedTiles.keys()]) if (!wantedKeys.has(k)) bakedTiles.delete(k);
   for (const b of activeBatches) if (!b.tiles.some((t) => wantedKeys.has(tileKey(t)))) b.ctl.abort();
   loadQueue.length = 0;

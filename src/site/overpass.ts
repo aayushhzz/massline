@@ -387,6 +387,7 @@ export async function loadSite(
   }
   if (deps.signal?.aborted) throw new Error("Site load cancelled");
   const why = lastErr instanceof Error ? lastErr.message : String(lastErr);
+  console.warn(`[site] Overpass failed for ${b.south.toFixed(4)},${b.west.toFixed(4)} (${why}); using offline file`);
   const noFallback = `Site data unavailable (${why}). No offline fallback in public/site-fallback.geojson.`;
   try {
     return { data: await loadFallbackData(deps.fetch, deps.fallbackUrl ?? FALLBACK_URL), source: "fallback" };
