@@ -351,6 +351,11 @@ export function buildExtrudedBundle(
 
 // ---------- Stylized Cinematic Architectural GLSL Shaders ----------
 
+// Shader settings (not rules): facade windows fade out with camera distance in metres so they
+// do not alias into dense white dots at city zoom.
+const WIN_FADE_NEAR_M = 150;
+const WIN_FADE_FAR_M = 600;
+
 const ARCH_VERT = /* glsl */ `
 attribute vec4 aMat;
 varying vec3 vWorldPos;
@@ -427,6 +432,7 @@ void main() {
   vec3 toCam = uCameraPos - vWorldPos;
   float dist = length(toCam);
   vec3 V = toCam / max(dist, 0.001);
+  float winFade = 1.0 - smoothstep(${WIN_FADE_NEAR_M.toFixed(1)}, ${WIN_FADE_FAR_M.toFixed(1)}, dist);
 
   float gloss = vMat.x;
   float winMask = vMat.y;
@@ -472,7 +478,7 @@ void main() {
 
     float mx = smoothstep(padX, padX + 0.05, cellUV.x) * (1.0 - smoothstep(1.0 - padX - 0.05, 1.0 - padX, cellUV.x));
     float my = smoothstep(padY0, padY0 + 0.05, cellUV.y) * (1.0 - smoothstep(padY1 - 0.05, padY1, cellUV.y));
-    inWindow = mx * my * isWall * winMask;
+    inWindow = mx * my * isWall * winMask * winFade;
 
     // Slight darkening of mullions/frames and subtle tint on recessed panes
     float paneRnd = hash21(vec2(bayIdx + floor(bSeed * 97.0), floorIdx + floor(bSeed * 53.0)));
