@@ -191,7 +191,8 @@ function applySimTime(nextMinutes: number, forceMapPaint = false) {
   simMinutes = normalizeMinutes(nextMinutes);
   const state = stylized3D.setTimeMinutes(simMinutes);
   updateClockUI(state);
-  if (!mapReady) return;
+  // Paint calls throw "Style is not done loading" until the style is ready; skip them and retry on the next frame.
+  if (!mapReady || !map.isStyleLoaded()) return;
 
   const now = performance.now();
   if (forceMapPaint || now - lastMapPaintUpdateMs >= 120) {
@@ -513,13 +514,16 @@ function roadLinesFC(ring: LL[], roads: Model["roads"]): FeatureCollection<LineS
 // The render area is the view plus one screen on each side. Tiles under the plot are always kept.
 function viewTileIds(): TileId[] {
   let box: BBox;
+  let view: BBox; // the screen itself, without the margin
   if (mapReady) {
     const b = map.getBounds();
     const w = b.getWest(), e = b.getEast(), s = b.getSouth(), n = b.getNorth();
     const dw = e - w, dh = n - s;
+    view = { south: s, north: n, west: w, east: e };
     box = { south: s - dh, north: n + dh, west: w - dw, east: e + dw };
   } else {
     box = bboxAround([CENTER], 500);
+    view = box;
   }
   const lo = tileOf(TILE_GRID, { lon: box.west, lat: box.south });
   const hi = tileOf(TILE_GRID, { lon: box.east, lat: box.north });
@@ -533,8 +537,13 @@ function viewTileIds(): TileId[] {
     plotKeys.add(tileKey(p));
     all.set(tileKey(p), p);
   }
+  // Tiles inside the screen come before the margin; within each group, nearest the midpoint first.
+  const onScreen = (t: TileId) => {
+    const b = tileBox(TILE_GRID, t);
+    return b.north > view.south && b.south < view.north && b.east > view.west && b.west < view.east;
+  };
   const dist = (t: TileId) => Math.hypot(t.i - mid.i, t.j - mid.j);
-  const sorted = [...all.values()].sort((a, b) => dist(a) - dist(b));
+  const sorted = [...all.values()].sort((a, b) => Number(!onScreen(a)) - Number(!onScreen(b)) || dist(a) - dist(b));
   const out: TileId[] = [];
   for (const t of sorted) {
     if (out.length < TILE_CAP || plotKeys.has(tileKey(t))) out.push(t);
