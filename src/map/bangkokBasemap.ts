@@ -67,9 +67,9 @@ export const BANGKOK_BASEMAP_PALETTES: Record<TimeOfDay, BasemapPalette> = {
     roadMajor: "#33425c",
     roadMotorway: "#4a5368",
     rail: "#3c4b64",
-    buildingLow: "#222d42",
-    buildingMid: "#283750",
-    buildingHigh: "#314666",
+    buildingLow: "#2e3d56",
+    buildingMid: "#3a4d6b",
+    buildingHigh: "#486082",
     buildingOpacity: 1,
   },
 };
@@ -77,7 +77,6 @@ export const BANGKOK_BASEMAP_PALETTES: Record<TimeOfDay, BasemapPalette> = {
 const BASE_BUILDING_FILTER: FilterSpecification = [
   "all",
   ["!=", ["get", "hide_3d"], true],
-  ["<=", ["coalesce", ["get", "render_height"], 10], 32],
 ];
 
 export function createBangkokMapStyle(offlineOnly = false): StyleSpecification {
@@ -96,7 +95,7 @@ export function createBangkokMapStyle(offlineOnly = false): StyleSpecification {
       openfreemap: {
         type: "vector",
         tiles: [offlineTilesTemplate()],
-        minzoom: 8,
+        minzoom: 14,
         maxzoom: 14,
         bounds: BANGKOK_OFFLINE_BOUNDS,
         attribution: "© OpenFreeMap · © OpenStreetMap contributors",
@@ -208,7 +207,7 @@ export function createBangkokMapStyle(offlineOnly = false): StyleSpecification {
         filter: BASE_BUILDING_FILTER,
         paint: {
           "fill-extrusion-color": buildingColorExpr(p),
-          "fill-extrusion-height": ["coalesce", ["get", "render_height"], 10],
+          "fill-extrusion-height": ["min", ["coalesce", ["get", "render_height"], 10], 80],
           "fill-extrusion-base": ["coalesce", ["get", "render_min_height"], 0],
           "fill-extrusion-opacity": p.buildingOpacity,
           "fill-extrusion-vertical-gradient": true,
@@ -230,29 +229,43 @@ function buildingColorExpr(p: BasemapPalette): ExpressionSpecification {
   ];
 }
 
-export function setBasemapBuildingExclusion(map: MaplibreMap, boxes: BBox[]) {
+export function setBasemapBuildingExclusion(
+  map: MaplibreMap,
+  boxes: BBox[],
+  circle?: { lon: number; lat: number; radiusM: number },
+) {
   if (!map.getLayer("bkk-buildings")) return;
-  if (boxes.length === 0) {
+  if (boxes.length === 0 && !circle) {
     map.setFilter("bkk-buildings", BASE_BUILDING_FILTER);
     return;
   }
-  const multiPoly = {
+  const polys: number[][][][] = boxes.map((b) => [[
+    [b.west, b.south],
+    [b.east, b.south],
+    [b.east, b.north],
+    [b.west, b.north],
+    [b.west, b.south],
+  ]]);
+  if (circle && circle.radiusM > 0) {
+    const steps = 24;
+    const dLat = circle.radiusM / 111_320;
+    const dLon = circle.radiusM / (111_320 * Math.cos((circle.lat * Math.PI) / 180));
+    const ring: number[][] = [];
+    for (let i = 0; i <= steps; i++) {
+      const a = (i / steps) * Math.PI * 2;
+      ring.push([circle.lon + Math.cos(a) * dLon, circle.lat + Math.sin(a) * dLat]);
+    }
+    polys.push([ring]);
+  }
+  const geom = polys.length === 1
+    ? { type: "Polygon" as const, coordinates: polys[0] }
+    : { type: "MultiPolygon" as const, coordinates: polys };
+  const feature = {
     type: "Feature" as const,
     properties: {},
-    geometry: {
-      type: "MultiPolygon" as const,
-      coordinates: boxes.map((b) => [
-        [
-          [b.west, b.south],
-          [b.east, b.south],
-          [b.east, b.north],
-          [b.west, b.north],
-          [b.west, b.south],
-        ],
-      ]),
-    },
+    geometry: geom,
   };
-  map.setFilter("bkk-buildings", ["all", BASE_BUILDING_FILTER, ["!", ["within", multiPoly]]] as unknown as FilterSpecification);
+  map.setFilter("bkk-buildings", ["all", BASE_BUILDING_FILTER, ["!", ["within", feature]]] as unknown as FilterSpecification);
 }
 
 export function applyBasemapTime(map: MaplibreMap, time: TimeOfDay) {

@@ -11,7 +11,7 @@ import { type EnvelopeResult, type BuildingType, type RuleId, sideSetbackAt } fr
 import { setSourceData, type SourceLike } from "./map/source";
 import { buildCityScene, buildDesignScene, buildTrafficFC, mergeCityScenes, type CitySceneFCs, type TrafficAgent } from "./map/city3d";
 import { createStylized3DLayer, type LookMode } from "./map/stylized3d";
-import { applyBasemapTime, createBangkokMapStyle, setBasemapBuildingExclusion } from "./map/bangkokBasemap";
+import { applyBasemapTime, BANGKOK_OFFLINE_BOUNDS, createBangkokMapStyle } from "./map/bangkokBasemap";
 import {
   CINEMATIC_PRESETS,
   DEFAULT_SIM_MINUTES,
@@ -92,8 +92,15 @@ const CAMERA_VIEWS: Record<CameraViewId, { zoom: number; pitch: number; bearing:
 let activeCamView: CameraViewId | "tour" | null = "aerial";
 let tourTimers: number[] = [];
 let tourRaf: number | null = null;
+let cameraMoving = false;
+let motionSettleTimer: number | null = null;
+let pendingSourceRefresh = false;
 let trafficAgents: TrafficAgent[] = [];
 let trafficStarted = false;
+
+function isMotionActive(): boolean {
+  return cameraMoving || tourRaf !== null || (mapReady && map.isMoving());
+}
 
 // Single shared simulated city time (minutes in [0, 1440)) driving clock, sky, sun, fog, reflections, and windows.
 const SPEED_STEPS = [1, 5, 20, 60] as const;
@@ -256,14 +263,16 @@ function basemapTimeOf(s: { phase: { id: string } }): "day" | "dusk" | "night" {
 
 function applySimTime(nextMinutes: number, forceMapPaint = false) {
   simMinutes = normalizeMinutes(nextMinutes);
+  const moving = isMotionActive();
+  // During active camera motion / animations (Aerial, flyTo, pan, zoom, Tour), defer passive time-of-day
+  // uniform & MapLibre paint updates until settled so every animation frame stays locked at 120+ FPS.
+  if (!forceMapPaint && moving) return;
   const now = performance.now();
-  // During passive playback, update 3D uniforms smoothly (~20 Hz) rather than forcing 120 Hz repaints
-  // when the camera is idle; active camera motion already renders at native display refresh rate.
   const shouldUpdate3D = forceMapPaint || now - lastAppliedTimeMs >= 50;
   if (!shouldUpdate3D) return;
   lastAppliedTimeMs = now;
 
-  const state = stylized3D.setTimeMinutes(simMinutes, forceMapPaint || !map.isMoving());
+  const state = stylized3D.setTimeMinutes(simMinutes, forceMapPaint || !moving);
   updateClockUI(state);
   if (!mapReady) return;
 
@@ -316,7 +325,8 @@ const map = new MaplibreMap({
   style: createBangkokMapStyle(IS_TEST),
   center: [CENTER.lon, CENTER.lat],
   zoom: IS_TEST ? 16.5 : AERIAL_VIEW.zoom,
-  minZoom: 8,
+  minZoom: 14.0,
+  maxBounds: BANGKOK_OFFLINE_BOUNDS,
   pitch: IS_TEST ? 55 : AERIAL_VIEW.pitch,
   bearing: IS_TEST ? -20 : AERIAL_VIEW.bearing,
   maxPitch: 80,
@@ -327,44 +337,18 @@ const map = new MaplibreMap({
 });
 const stylized3D = createStylized3DLayer("stylized-3d", CENTER, { transparentGround: !IS_TEST });
 
-// Adaptive pixelRatio guard: preserves full native Retina when within the 120 FPS (8.33 ms) budget,
-// and steps down gently only if sustained frame intervals during active motion exceed budget on slower GPUs.
-if (!IS_TEST && typeof window !== "undefined") {
-  const nativeDpr = Math.min(window.devicePixelRatio || 1, 2);
-  let activeDpr = nativeDpr;
-  let slowStreak = 0;
-  let fastStreak = 0;
-  let lastFrameTs = 0;
-  map.on("render", () => {
-    const now = performance.now();
-    if (!map.isMoving()) {
-      lastFrameTs = 0;
-      return;
-    }
-    if (lastFrameTs > 0) {
-      const dt = now - lastFrameTs;
-      if (dt > 11.5 && dt < 200) {
-        slowStreak++;
-        fastStreak = 0;
-        if (slowStreak >= 24 && activeDpr > 1.25) {
-          activeDpr = Math.max(1.25, Number((activeDpr - 0.25).toFixed(2)));
-          map.setPixelRatio(activeDpr);
-          slowStreak = 0;
-        }
-      } else if (dt > 0 && dt < 8.5) {
-        fastStreak++;
-        slowStreak = 0;
-        if (fastStreak >= 120 && activeDpr < nativeDpr) {
-          activeDpr = Math.min(nativeDpr, Number((activeDpr + 0.25).toFixed(2)));
-          map.setPixelRatio(activeDpr);
-          fastStreak = 0;
-        }
-      } else {
-        slowStreak = 0;
-      }
-    }
-    lastFrameTs = now;
-  });
+// Fine street-detail MapLibre fill-extrusion layers (trees, props, cars, crosswalks):
+// hidden while the camera is actively moving/animating so MapLibre never re-tiles or extrudes
+// thousands of tiny street props mid-flight, then restored cleanly once the camera settles.
+const MOTION_DETAIL_LAYERS = ["site-trees", "site-props", "site-vehicles", "site-crosswalks", "plot-trees"] as const;
+let detailLayersVisible = true;
+function setDetailLayersVisible(visible: boolean) {
+  if (!mapReady || detailLayersVisible === visible) return;
+  detailLayersVisible = visible;
+  const v = visible ? "visible" : "none";
+  for (const id of MOTION_DETAIL_LAYERS) {
+    if (map.getLayer(id)) map.setLayoutProperty(id, "visibility", v);
+  }
 }
 
 function plotCenter(): LL {
@@ -388,6 +372,10 @@ function cancelTour() {
   if (tourRaf !== null) {
     cancelAnimationFrame(tourRaf);
     tourRaf = null;
+    if (!cameraMoving) {
+      stylized3D.setMoving(false);
+      setDetailLayersVisible(true);
+    }
   }
   if (activeCamView === "tour") {
     updateCamBar(null);
@@ -428,6 +416,11 @@ function playBuildingTour(target: LL = plotCenter()) {
   });
 
   const tid = window.setTimeout(() => {
+    // Ensure the full 360° city around the plot is built and resident in GPU memory once before orbiting,
+    // then keep motion mode active so moveend/sourcedata/shadow rebuilds never run mid-orbit.
+    ensureTiles();
+    stylized3D.setMoving(true);
+    setDetailLayersVisible(false);
     const orbitStart = performance.now();
     const baseBearing = map.getBearing();
     const degPerSec = 16;
@@ -477,8 +470,9 @@ function startTrafficLoop() {
   const t0 = performance.now();
   let lastUpdate = 0;
   function tick(now: number) {
-    // Traffic is sub-pixel when zoomed out, so only animate it at street zoom and at a relaxed rate.
-    if (mapReady && trafficAgents.length > 0 && map.getZoom() >= TRAFFIC_MIN_ZOOM && now - lastUpdate >= TRAFFIC_INTERVAL_MS) {
+    // Pause vehicle GeoJSON updates while the camera is moving or animating so 120+ FPS motion never drops frames;
+    // vehicles resume smoothly once the camera settles.
+    if (mapReady && !isMotionActive() && trafficAgents.length > 0 && map.getZoom() >= TRAFFIC_MIN_ZOOM && now - lastUpdate >= TRAFFIC_INTERVAL_MS) {
       lastUpdate = now;
       setData("site-vehicles", buildTrafficFC(trafficAgents, (now - t0) / 1000));
     }
@@ -556,8 +550,8 @@ function siteObjectId(d: SiteData | null): string {
 }
 
 const VECTOR_DETAIL_ZOOM = 13.0;
-const RENDER_RADIUS_M = 600;
-const VECTOR_BUILDING_CAP = 4500;
+const RENDER_RADIUS_M = 2500;
+const VECTOR_BUILDING_CAP = 5000;
 const VECTOR_ROAD_CAP = 900;
 const VECTOR_GREEN_CAP = 200;
 let lastVectorCounts = { buildings: 0, roads: 0 };
@@ -574,7 +568,7 @@ const ROAD_CLASS_MAP: Record<string, string> = {
 
 // Extract decoded offline vector-tile buildings, roads, and parks within a 600 m radius of the camera
 // so the city renders in the stylized-3D + city3D look with zero network API calls.
-function queryOpenFreeMapSite(center: LL, excludeBoxes: BBox[]): { site: SiteData; box: BBox } | null {
+function queryOpenFreeMapSite(center: LL, existingBuildingKeys: Set<string>, excludeRoadBoxes: BBox[]): { site: SiteData; box: BBox } | null {
   if (IS_TEST || !mapReady || map.getZoom() < VECTOR_DETAIL_ZOOM || !map.getSource("openfreemap")) return null;
   const b = map.getBounds();
   const maxBox = bboxAround([center], RENDER_RADIUS_M);
@@ -594,17 +588,19 @@ function queryOpenFreeMapSite(center: LL, excludeBoxes: BBox[]): { site: SiteDat
   };
   const inBox = (lon: number, lat: number, bb: BBox) => lat >= bb.south && lat <= bb.north && lon >= bb.west && lon <= bb.east;
   const inRadius = (lon: number, lat: number) => distSqM(lon, lat) <= radiusSqM;
-  const inExcluded = (lon: number, lat: number) => excludeBoxes.some((eb) => inBox(lon, lat, eb));
+  const inExcludedRoad = (lon: number, lat: number) => excludeRoadBoxes.some((eb) => inBox(lon, lat, eb));
 
   const rawBuildings: { d2: number; b: Building }[] = [];
-  const seenBuildings = new Set<string>();
+  const seenBuildings = new Set<string>(existingBuildingKeys);
   const pushBuilding = (ring: number[][], props: Record<string, unknown>) => {
     if (ring.length < 3) return;
     const [lon0, lat0] = ring[0];
-    if (!inBox(lon0, lat0, box) || !inRadius(lon0, lat0) || inExcluded(lon0, lat0)) return;
+    if (!inBox(lon0, lat0, box) || !inRadius(lon0, lat0)) return;
     const rawH = Number(props.render_height ?? 10);
     if (!Number.isFinite(rawH)) return;
-    const key = `${lon0.toFixed(5)},${lat0.toFixed(5)}`;
+    // Deduplicate at ~11 m grid resolution so vector-tile buildings seamlessly fill any gaps
+    // in offline fallback tiles without double-rendering the same building.
+    const key = `${Math.round(lon0 * 10000)},${Math.round(lat0 * 10000)}`;
     if (seenBuildings.has(key)) return;
     seenBuildings.add(key);
     const minH = Number(props.render_min_height ?? 0);
@@ -638,7 +634,7 @@ function queryOpenFreeMapSite(center: LL, excludeBoxes: BBox[]): { site: SiteDat
     const highway = ROAD_CLASS_MAP[String(props.class ?? "")];
     if (!highway) return;
     const mid = line[Math.floor(line.length / 2)];
-    if (!inBox(mid[0], mid[1], box) || !inRadius(mid[0], mid[1]) || inExcluded(mid[0], mid[1])) return;
+    if (!inBox(mid[0], mid[1], box) || !inRadius(mid[0], mid[1]) || inExcludedRoad(mid[0], mid[1])) return;
     const key = `${line[0][0].toFixed(5)},${line[0][1].toFixed(5)}->${line[line.length - 1][0].toFixed(5)},${line[line.length - 1][1].toFixed(5)}`;
     if (seenRoads.has(key)) return;
     seenRoads.add(key);
@@ -669,7 +665,7 @@ function queryOpenFreeMapSite(center: LL, excludeBoxes: BBox[]): { site: SiteDat
   const pushGreen = (ring: number[][]) => {
     if (greens.length >= VECTOR_GREEN_CAP || ring.length < 3) return;
     const [lon0, lat0] = ring[0];
-    if (!inBox(lon0, lat0, box) || !inRadius(lon0, lat0) || inExcluded(lon0, lat0)) return;
+    if (!inBox(lon0, lat0, box) || !inRadius(lon0, lat0) || inExcludedRoad(lon0, lat0)) return;
     const key = `${lon0.toFixed(5)},${lat0.toFixed(5)}`;
     if (seenGreens.has(key)) return;
     seenGreens.add(key);
@@ -709,9 +705,15 @@ function renderCityContext() {
   const inputs = plotInputKey();
   const tiles = renderedTiles();
   const parts: CitySceneFCs[] = [];
-  const activeBoxes: BBox[] = [];
+  const activeRoadBoxes: BBox[] = [];
+  const existingBuildingKeys = new Set<string>();
   for (const { tile, key: tileId, data } of tiles) {
-    if (data.buildings.length > 0 || data.roads.length > 0) activeBoxes.push(tileBox(TILE_GRID, tile));
+    if (data.roads.length > 0) activeRoadBoxes.push(tileBox(TILE_GRID, tile));
+    for (const b of data.buildings) {
+      if (b.coords.length >= 3) {
+        existingBuildingKeys.add(`${Math.round(b.coords[0].lon * 10000)},${Math.round(b.coords[0].lat * 10000)}`);
+      }
+    }
     let hit = tileScenes.get(tileId);
     if (!hit || hit.data !== data || hit.inputs !== inputs) {
       hit = { data, inputs, scene: buildCityScene({ site: data, plotRing, center: CENTER, buildingType, disabledRules, preserveRealContext: true }) };
@@ -722,7 +724,7 @@ function renderCityContext() {
 
   const focus = viewFocusCenter();
   const vecCellKey = mapReady && map.getZoom() >= VECTOR_DETAIL_ZOOM
-    ? `${Math.round(focus.lon / 0.001)},${Math.round(focus.lat / 0.001)}|${inputs}|${activeBoxes.length}`
+    ? `${Math.round(focus.lon / 0.001)},${Math.round(focus.lat / 0.001)}|${inputs}|${existingBuildingKeys.size}`
     : "";
   let vecEntry = vecCellKey ? vectorSceneCache.get(vecCellKey) : undefined;
   let vec: { site: SiteData; box: BBox } | null = null;
@@ -730,14 +732,12 @@ function renderCityContext() {
     lruSet(vectorSceneCache, vecCellKey, vecEntry, VECTOR_SCENE_CACHE_CAP);
     vec = { site: vecEntry.site, box: vecEntry.box };
     parts.push(vecEntry.scene);
-    activeBoxes.push(vecEntry.box);
   } else if (vecCellKey) {
-    vec = queryOpenFreeMapSite(focus, activeBoxes);
+    vec = queryOpenFreeMapSite(focus, existingBuildingKeys, activeRoadBoxes);
     if (vec) {
       const vecScene = buildCityScene({ site: vec.site, plotRing, center: focus, buildingType, disabledRules, preserveRealContext: true });
       lruSet(vectorSceneCache, vecCellKey, { site: vec.site, box: vec.box, scene: vecScene }, VECTOR_SCENE_CACHE_CAP);
       parts.push(vecScene);
-      activeBoxes.push(vec.box);
     }
   }
 
@@ -747,11 +747,8 @@ function renderCityContext() {
     : buildCityScene({ site: IS_TEST ? null : emptyRealSite, plotRing, center: CENTER, buildingType, disabledRules, preserveRealContext: !IS_TEST });
 
   if (mapReady) {
-    const detailed = map.getZoom() >= VECTOR_DETAIL_ZOOM;
-    if (map.getLayer("bkk-buildings")) {
-      map.setLayoutProperty("bkk-buildings", "visibility", detailed ? "none" : "visible");
-    }
-    if (!detailed) setBasemapBuildingExclusion(map, activeBoxes);
+    // All visible buildings (core + horizon) are rendered once in the Three.js stylized-3d PBR layer;
+    // bkk-buildings stays hidden so flat MapLibre boxes never poke through or double-render.
     const hasSrc = Boolean(map.getSource("openfreemap"));
     lastVectorCounts = {
       buildings: vec ? vec.site.buildings.length : hasSrc ? map.querySourceFeatures("openfreemap", { sourceLayer: "building" }).length : 0,
@@ -1422,18 +1419,61 @@ map.on("load", () => {
   applySimTime(simMinutes, true);
   // Load real Bangkok site context immediately on startup so the city never swaps/morphs when the user starts drawing.
   ensureTiles();
-  map.on("moveend", ensureTiles);
-  map.on("zoomend", () => {
-    if (!mapReady || !map.getLayer("bkk-buildings")) return;
-    map.setLayoutProperty("bkk-buildings", "visibility", map.getZoom() >= VECTOR_DETAIL_ZOOM ? "none" : "visible");
-  });
   let sourceDataRaf: number | null = null;
   let lastSourceBldgCount = -1;
+
+  const flushSettledMotion = () => {
+    motionSettleTimer = null;
+    if (tourRaf !== null || map.isMoving()) return;
+    cameraMoving = false;
+    stylized3D.setMoving(false);
+    setDetailLayersVisible(true);
+    if (pendingSourceRefresh) {
+      pendingSourceRefresh = false;
+      const bldgCount = map.getZoom() >= VECTOR_DETAIL_ZOOM
+        ? map.querySourceFeatures("openfreemap", { sourceLayer: "building" }).length
+        : 0;
+      if (bldgCount !== lastSourceBldgCount) {
+        lastSourceBldgCount = bldgCount;
+        vectorSceneCache.clear();
+        cityKey = "";
+      }
+    }
+    ensureTiles();
+    applySimTime(simMinutes, false);
+  };
+
+  map.on("movestart", () => {
+    cameraMoving = true;
+    stylized3D.setMoving(true);
+    setDetailLayersVisible(false);
+    if (motionSettleTimer !== null) {
+      window.clearTimeout(motionSettleTimer);
+      motionSettleTimer = null;
+    }
+  });
+  map.on("moveend", () => {
+    if (tourRaf !== null) return; // Tour orbits a fixed target; keep motion mode active until Tour stops.
+    if (IS_TEST) {
+      flushSettledMotion();
+      return;
+    }
+    if (motionSettleTimer !== null) window.clearTimeout(motionSettleTimer);
+    motionSettleTimer = window.setTimeout(flushSettledMotion, 180);
+  });
   map.on("sourcedata", (e) => {
-    if (e.sourceId !== "openfreemap" || !e.isSourceLoaded || sourceDataRaf !== null) return;
+    if (e.sourceId !== "openfreemap" || !e.isSourceLoaded) return;
+    if (isMotionActive()) {
+      pendingSourceRefresh = true;
+      return;
+    }
+    if (sourceDataRaf !== null) return;
     sourceDataRaf = requestAnimationFrame(() => {
       sourceDataRaf = null;
-      if (!mapReady || dragIndex !== null || draggingPlot) return;
+      if (!mapReady || dragIndex !== null || draggingPlot || isMotionActive()) {
+        if (isMotionActive()) pendingSourceRefresh = true;
+        return;
+      }
       const bldgCount = map.getZoom() >= VECTOR_DETAIL_ZOOM
         ? map.querySourceFeatures("openfreemap", { sourceLayer: "building" }).length
         : 0;
