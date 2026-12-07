@@ -479,6 +479,8 @@ map.on("load", () => {
   });
   mapReady = true;
   render();
+  // Test hook for the A8 browser test: read-only access to the map and the model.
+  (window as unknown as { __test: unknown }).__test = { map: () => map, model: () => model };
   // ?example=1 loads the example plot on start (used for screenshots and demos).
   if (new URLSearchParams(location.search).has("example")) loadExample();
 });

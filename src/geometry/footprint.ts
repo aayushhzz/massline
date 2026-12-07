@@ -10,6 +10,23 @@ const DISC_SIDES = 64;
 // Vertices at r / cos(π/N): polygon edges sit at distance r, so the polygon overshoots the disc by ~π²/(3N²) (0.1% at N = 64).
 const DISC_SCALE = 1 / Math.cos(Math.PI / DISC_SIDES);
 
+// Snap to a 0.1 mm grid and drop repeated points. Points that differ only by float noise (about 1e-9 m)
+// otherwise make polygon-clipping fail with "Unable to complete output ring".
+// shortcut: grid snapping, not exact arithmetic; points within the same grid cell merge.
+const SNAP_M = 1e-4;
+function snapRing(r: Ring): Ring {
+  const out: Ring = [];
+  for (const [x, y] of r) {
+    const p: [number, number] = [Math.round(x / SNAP_M) * SNAP_M, Math.round(y / SNAP_M) * SNAP_M];
+    const last = out[out.length - 1];
+    if (!last || last[0] !== p[0] || last[1] !== p[1]) out.push(p);
+  }
+  const first = out[0];
+  const end = out[out.length - 1];
+  if (out.length > 1 && first[0] === end[0] && first[1] === end[1]) out.pop();
+  return out;
+}
+
 function disc(c: Pt, r: number): Ring {
   const rr = r * DISC_SCALE;
   return Array.from({ length: DISC_SIDES }, (_, i) => {
@@ -45,7 +62,7 @@ export function setbackFootprint(plot: Pt[], setbacks: number[]): FootprintPolyg
   if (setbacks.some((s) => !Number.isFinite(s) || s < 0)) {
     throw new Error("setbacks must be finite and >= 0");
   }
-  const subject: Polygon = [ring.map((p) => [p.x, p.y] as [number, number])];
+  const subject: Polygon = [snapRing(ring.map((p) => [p.x, p.y] as [number, number]))];
   const clips: Polygon[] = [];
   const n = ring.length;
   ring.forEach((a, i) => {
@@ -60,7 +77,11 @@ export function setbackFootprint(plot: Pt[], setbacks: number[]): FootprintPolyg
     if (r > 0) clips.push([disc(v, r)]);
   });
   if (clips.length === 0) return [{ outer: ring, holes: [] }];
-  const result = polygonClipping.difference(subject, ...clips);
+  // Union the cutters first: strips and corner discs overlap and share edges, which can make
+  // polygon-clipping's sweep line fail ("Unable to find segment") on a single multi-cutter difference.
+  const snapped = clips.map((p) => p.map(snapRing));
+  const cutter = polygonClipping.union(snapped[0], ...snapped.slice(1));
+  const result = polygonClipping.difference(subject, cutter);
   return result.map((poly) => {
     const [outer, ...holes] = poly;
     const toPts = (r: Ring): Pt[] => openRing(r.map(([x, y]) => ({ x, y })));

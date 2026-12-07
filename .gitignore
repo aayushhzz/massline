@@ -15,3 +15,5 @@ harness/.gate.lock
 .env*
 !.env.example
 .wrangler/
+test-results/
+playwright-report/
