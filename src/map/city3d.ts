@@ -1102,6 +1102,9 @@ export type CitySceneFCs = {
   props: FeatureCollection<Polygon>;
 };
 
+// Site-level tree and bush scatter, cached per loaded site (keyed by the site object).
+const siteScatterCache = new WeakMap<SiteData, ReturnType<typeof scatterTreesAndBushes>>();
+
 export function buildCityScene(opts: {
   site: SiteData | null;
   plotRing: LL[] | null;
@@ -1155,7 +1158,17 @@ export function buildCityScene(opts: {
   const allGreens = [...(data.greens ?? []), ...syntheticGreens];
 
   const explicitTrees = (data.trees ?? []).map((t) => ({ pt: lonLatToUtm47N(t.coord) }));
-  const { trees, bushes } = scatterTreesAndBushes(data.roads, allGreens, buildingPolys, centerPt, plotPts, explicitTrees);
+  // Tree and bush scatter is the costliest step and depends on the site, not the plot. For real site data it is
+  // computed once per site and the plot is applied as a filter on the tree points.
+  // shortcut: bushes are not filtered by the plot footprint (their centres are not stored); a few may sit under the plot.
+  let scatter = siteScatterCache.get(opts.site as SiteData);
+  if (useRealBangkok && opts.site && !scatter) {
+    scatter = scatterTreesAndBushes(data.roads, allGreens, buildingPolys, centerPt, null, explicitTrees);
+    siteScatterCache.set(opts.site, scatter);
+  }
+  const { trees, bushes } = useRealBangkok && scatter
+    ? { trees: plotPts ? scatter.trees.filter((t) => !pointInPoly(t.pt, plotPts)) : scatter.trees, bushes: scatter.bushes }
+    : scatterTreesAndBushes(data.roads, allGreens, buildingPolys, centerPt, plotPts, explicitTrees);
   const { traffic, crosswalks, streetlights } = buildRoadLifeFeatures(data.roads, centerPt, plotPts);
 
   const buildingsFC = useRealBangkok
