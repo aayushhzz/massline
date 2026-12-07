@@ -11,7 +11,7 @@ import { type EnvelopeResult, type BuildingType, type RuleId, sideSetbackAt } fr
 import { setSourceData, type SourceLike } from "./map/source";
 import { buildCityScene, buildDesignScene, buildTrafficFC, type TrafficAgent } from "./map/city3d";
 import { createStylized3DLayer, type LookMode } from "./map/stylized3d";
-import { createBangkokMapStyle, setOpenFreeMapNearFieldClip } from "./map/bangkokBasemap";
+import { applyBasemapTime, createBangkokMapStyle, setOpenFreeMap3DVisible, setOpenFreeMapNearFieldClip } from "./map/bangkokBasemap";
 import {
   CINEMATIC_PRESETS,
   DEFAULT_SIM_MINUTES,
@@ -51,6 +51,7 @@ let recomputeMs = 0;
 let site: SiteData | null = null;
 let siteBox: BBox | null = null;
 let siteStatus = "Offline fallback ready";
+let show3DHorizon = true;
 let dragIndex: number | null = null;
 let draggingPlot = false;
 let plotDragLastUtm: { x: number; y: number } | null = null;
@@ -163,6 +164,14 @@ function updateClockUI(state: TimeOfDayState) {
   });
 }
 
+// Map the continuous sim state onto the basemap's Day / Dusk / Night palettes (same buckets as the 3D layer).
+function basemapTimeOf(s: { phase: { id: string } }): "day" | "dusk" | "night" {
+  const id = s.phase.id;
+  if (id === "night" || id === "blue-hour") return "night";
+  if (id === "golden" || id === "sunset" || id === "dawn") return "dusk";
+  return "day";
+}
+
 function applySimTime(nextMinutes: number, forceMapPaint = false) {
   simMinutes = normalizeMinutes(nextMinutes);
   const state = stylized3D.setTimeMinutes(simMinutes);
@@ -172,7 +181,7 @@ function applySimTime(nextMinutes: number, forceMapPaint = false) {
   const now = performance.now();
   if (forceMapPaint || now - lastMapPaintUpdateMs >= 120) {
     lastMapPaintUpdateMs = now;
-    map.setPaintProperty("bg", "background-color", state.bgColorHex);
+    applyBasemapTime(map, basemapTimeOf(state));
     map.setPaintProperty("site-roads", "line-color", state.roadColorHex);
     map.setPaintProperty("site-roads-casing", "line-color", state.sidewalkColorHex);
     map.setSky(state.mapSky);
@@ -205,7 +214,7 @@ const map = new MaplibreMap({
   bearing: IS_TEST ? -20 : AERIAL_VIEW.bearing,
   maxPitch: 80,
 });
-const stylized3D = createStylized3DLayer("stylized-3d", CENTER);
+const stylized3D = createStylized3DLayer("stylized-3d", CENTER, { transparentGround: !IS_TEST });
 
 function plotCenter(): LL {
   const ring = model.valid?.ring;
@@ -634,11 +643,19 @@ function renderPanel() {
         ${RULE_IDS.map((r) => ruleRow(r)).join("")}
       </details>
     </section>
+    <label class="row"><input type="checkbox" id="toggle-horizon-3d" ${show3DHorizon ? "checked" : ""}> City-wide Bangkok 3D skyline (OpenFreeMap)</label>
     <div class="panel-foot">
       <span>${siteStatus}</span>
       <button id="export-site" ${site ? "" : "disabled"}>Export</button>
     </div>`;
 
+  const horizonCb = document.getElementById("toggle-horizon-3d") as HTMLInputElement | null;
+  if (horizonCb) {
+    horizonCb.onchange = () => {
+      show3DHorizon = horizonCb.checked;
+      if (mapReady) setOpenFreeMap3DVisible(map, show3DHorizon);
+    };
+  }
   const exportBtn = document.getElementById("export-site");
   if (exportBtn) exportBtn.onclick = () => exportSite();
   panel.querySelectorAll<HTMLInputElement>("input[data-rule]").forEach((cb) => {

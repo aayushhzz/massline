@@ -680,7 +680,11 @@ function createArchMaterial(isSubject: boolean, paperHex: number): THREE.ShaderM
   });
 }
 
-export function createStylized3DLayer(id: string, originLL: LL): Stylized3DController {
+export function createStylized3DLayer(
+  id: string,
+  originLL: LL,
+  opts: { transparentGround?: boolean } = {},
+): Stylized3DController {
   const origin = makeLocalOrigin(originLL);
   let mapRef: MaplibreMap | null = null;
   let renderer: THREE.WebGLRenderer | null = null;
@@ -738,6 +742,25 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
   sunMesh.renderOrder = 0;
   scene.add(sunMesh);
 
+  // Real-time sun shadows onto a transparent ground, only when the OpenFreeMap basemap sits underneath.
+  // The light has zero intensity, so existing shading is unchanged.
+  const shadowLight = new THREE.DirectionalLight(0xffffff, 0);
+  let shadowGround: THREE.Mesh | null = null;
+  if (opts.transparentGround) {
+    shadowLight.castShadow = true;
+    shadowLight.shadow.mapSize.set(2048, 2048);
+    Object.assign(shadowLight.shadow.camera, { left: -700, right: 700, top: 700, bottom: -700, near: 1, far: 2000 });
+    shadowLight.shadow.camera.updateProjectionMatrix();
+    scene.add(shadowLight, shadowLight.target);
+    shadowGround = new THREE.Mesh(
+      new THREE.PlaneGeometry(8000, 8000).rotateX(-Math.PI / 2),
+      new THREE.ShadowMaterial({ color: 0x1a1e26, opacity: 0.32, transparent: true, depthWrite: false }),
+    );
+    shadowGround.position.y = 0.01;
+    shadowGround.receiveShadow = true;
+    scene.add(shadowGround);
+  }
+
   // Groups
   let cityMesh: THREE.Mesh | null = null;
   let cityLines: THREE.LineSegments | null = null;
@@ -756,6 +779,7 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
   const invProj = new THREE.Matrix4();
   const eyeClip = new THREE.Vector4();
   const sunVec = new THREE.Vector3();
+  const lightVec = new THREE.Vector3();
 
   function syncShaderUniforms(mat: THREE.ShaderMaterial, lp: LookPreset, s: TimeOfDayState) {
     mat.uniforms.uLightDir.value.set(s.lightDir[0], s.lightDir[1], s.lightDir[2]);
@@ -856,6 +880,7 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
         antialias: true,
       });
       renderer.autoClear = false;
+      if (opts.transparentGround) renderer.shadowMap.enabled = true;
       applyLookAndTime();
     },
     render(_gl: WebGL2RenderingContext, options: CustomRenderMethodInput) {
@@ -883,6 +908,15 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
         sunMesh.lookAt(camLocal);
       }
 
+      if (shadowLight.castShadow) {
+        // Keep the shadow frustum centred on the camera and aligned with the sun.
+        const s = timeState;
+        lightVec.set(s.sunDir[0], Math.max(0.05, s.sunDir[1]), s.sunDir[2]).normalize();
+        shadowLight.position.copy(camLocal).addScaledVector(lightVec, 600);
+        shadowLight.target.position.copy(camLocal);
+        shadowLight.target.updateMatrixWorld();
+      }
+
       renderer.resetState();
       renderer.render(scene, camera);
     },
@@ -903,6 +937,7 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
         edgeThresholdDeg: 20,
       });
       [cityMesh, cityLines] = replacePair(cityMesh, cityLines, bundle, cityMat, cityLineMat, 1);
+      if (cityMesh) cityMesh.castShadow = true;
     },
     setCityExtras(extras: { waters?: FeatureCollection<Polygon>; elevatedRails?: FeatureCollection<LineString> }) {
       for (const o of extraObjects) scene.remove(o);
@@ -980,6 +1015,7 @@ export function createStylized3DLayer(id: string, originLL: LL): Stylized3DContr
       for (const o of extraObjects) scene.remove(o);
       extraWaterMat.dispose();
       extraViaductMat.dispose();
+      if (shadowGround) { scene.remove(shadowGround); shadowGround.geometry.dispose(); (shadowGround.material as THREE.Material).dispose(); }
       designMat.dispose();
       envelopeMat.dispose();
       cityLineMat.dispose();
