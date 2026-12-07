@@ -16,28 +16,28 @@ import { RULES } from "../rules/table";
 import type { Building, ElevatedRail, GreenArea, Road, SiteData, WaterArea } from "../site/overpass";
 import type { LL } from "../state/model";
 
-const GLASS_TOWER_COLORS = ["#2d5d72", "#346a82", "#285266", "#3b768f"];
-const BRICK_BUILDING_COLORS = ["#b55c46", "#c46d52", "#a8523d", "#c9835b"];
-const WARM_STUCCO_COLORS = ["#dfd3bc", "#d6c3a1", "#e4dcc9", "#cbbba0"];
-const SKYLINE_COLORS = ["#7d99ad", "#8ba5b8", "#6e8ca3", "#96aec0"];
-const ROOF_DARK = "#4b525e";
-const ROOF_TERRA = "#9e4f3f";
-const SLAB_LIGHT = "#e8e5dc";
-const TRUNK_COLOR = "#6b4735";
+const GLASS_TOWER_COLORS = ["#426c82", "#3a6178", "#4e7a8f", "#45687d"];
+const BRICK_BUILDING_COLORS = ["#c77a63", "#b86a55", "#cf8c72", "#ab6150"];
+const WARM_STUCCO_COLORS = ["#ede5d6", "#e4d8c4", "#f0eae0", "#d9ccb6"];
+const SKYLINE_COLORS = ["#7b8fa3", "#889bad", "#708498", "#93a4b5"];
+const ROOF_DARK = "#3d4350";
+const ROOF_TERRA = "#a65d4b";
+const SLAB_LIGHT = "#ebe6dc";
+const TRUNK_COLOR = "#664a3a";
 
 const DECIDUOUS_TIERS = [
-  { scale: 1.0, z0: 0.30, z1: 0.64, sides: 7, rot: 0, colors: ["#56993d", "#63a845", "#4c8a35", "#6eb54e"] },
-  { scale: 0.76, z0: 0.56, z1: 0.86, sides: 6, rot: 0.45, colors: ["#6ab04b", "#77bf54", "#5ea142", "#82cc5d"] },
-  { scale: 0.44, z0: 0.80, z1: 1.0, sides: 5, rot: 0.9, colors: ["#7ec75a", "#8bd465", "#70b84f", "#95de6e"] },
+  { scale: 1.0, z0: 0.30, z1: 0.64, sides: 7, rot: 0, colors: ["#4d7d46", "#588a4e", "#44703e", "#619455"] },
+  { scale: 0.76, z0: 0.56, z1: 0.86, sides: 6, rot: 0.45, colors: ["#5c8f52", "#689c5b", "#528249", "#72a663"] },
+  { scale: 0.44, z0: 0.80, z1: 1.0, sides: 5, rot: 0.9, colors: ["#6fa361", "#7aad6a", "#639456", "#85b874"] },
 ];
 
 const PINE_TIERS = [
-  { scale: 0.95, z0: 0.22, z1: 0.52, sides: 5, rot: 0.1, colors: ["#467d31", "#4f8a38", "#3e702b", "#57963e"] },
-  { scale: 0.68, z0: 0.48, z1: 0.78, sides: 5, rot: 0.7, colors: ["#55943c", "#60a344", "#4b8534", "#69b04b"] },
-  { scale: 0.38, z0: 0.72, z1: 1.0, sides: 5, rot: 1.3, colors: ["#67ab48", "#74ba52", "#5c9c3f", "#7ec75a"] },
+  { scale: 0.95, z0: 0.22, z1: 0.52, sides: 5, rot: 0.1, colors: ["#3f693e", "#487546", "#375e36", "#50804d"] },
+  { scale: 0.68, z0: 0.48, z1: 0.78, sides: 5, rot: 0.7, colors: ["#4c7a49", "#568752", "#436e41", "#5f915a"] },
+  { scale: 0.38, z0: 0.72, z1: 1.0, sides: 5, rot: 1.3, colors: ["#5c8c57", "#679961", "#52804e", "#71a36b"] },
 ];
 
-const VEHICLE_COLORS = ["#f5b82e", "#d94b3d", "#3a7bd5", "#2fa89c", "#f0f0ec", "#e67e22", "#9b59b6"];
+const VEHICLE_COLORS = ["#e0ad48", "#c9594b", "#4c7ab5", "#438c87", "#e8e6e1", "#d47c45", "#6a647a"];
 
 const HIGHWAY_DEFAULT_WIDTH: Record<string, number> = {
   motorway: 20,
@@ -51,10 +51,8 @@ const HIGHWAY_DEFAULT_WIDTH: Record<string, number> = {
   service: 5.5,
 };
 
-let activeSeed = 0;
-
 function hash2D(x: number, y: number): number {
-  const s = Math.sin(x * 12.9898 + y * 78.233 + activeSeed * 37.719) * 43758.5453;
+  const s = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
   return s - Math.floor(s);
 }
 
@@ -106,6 +104,44 @@ function nearAnyRoad(p: Pt, roadPts: Pt[][], minClearanceM: number): boolean {
 function insideAnyPoly(p: Pt, polys: Pt[][]): boolean {
   for (const poly of polys) {
     if (poly.length >= 3 && pointInPoly(p, poly)) return true;
+  }
+  return false;
+}
+
+function segsIntersect(a: Pt, b: Pt, c: Pt, d: Pt): boolean {
+  const cross = (o: Pt, p: Pt, q: Pt) => (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x);
+  const d1 = cross(c, d, a);
+  const d2 = cross(c, d, b);
+  const d3 = cross(a, b, c);
+  const d4 = cross(a, b, d);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+
+function polysOverlap(a: Pt[], b: Pt[]): boolean {
+  if (a.length < 3 || b.length < 3) return false;
+  let aMinX = Infinity, aMaxX = -Infinity, aMinY = Infinity, aMaxY = -Infinity;
+  for (const p of a) {
+    if (p.x < aMinX) aMinX = p.x;
+    if (p.x > aMaxX) aMaxX = p.x;
+    if (p.y < aMinY) aMinY = p.y;
+    if (p.y > aMaxY) aMaxY = p.y;
+  }
+  let bMinX = Infinity, bMaxX = -Infinity, bMinY = Infinity, bMaxY = -Infinity;
+  for (const p of b) {
+    if (p.x < bMinX) bMinX = p.x;
+    if (p.x > bMaxX) bMaxX = p.x;
+    if (p.y < bMinY) bMinY = p.y;
+    if (p.y > bMaxY) bMaxY = p.y;
+  }
+  if (aMaxX < bMinX || bMaxX < aMinX || aMaxY < bMinY || bMaxY < aMinY) return false;
+  for (const p of a) if (pointInPoly(p, b)) return true;
+  for (const p of b) if (pointInPoly(p, a)) return true;
+  for (let i = 0; i < a.length; i++) {
+    const a1 = a[i], a2 = a[(i + 1) % a.length];
+    for (let j = 0; j < b.length; j++) {
+      const b1 = b[j], b2 = b[(j + 1) % b.length];
+      if (segsIntersect(a1, a2, b1, b2)) return true;
+    }
   }
   return false;
 }
@@ -292,7 +328,7 @@ function buildBuildingFeatures(
     if (lotAreaM2 < 25) continue;
     features.push({
       type: "Feature",
-      properties: { base: 0, top: 0.25, color: "#d6d1c6" },
+      properties: { base: 0, top: 0.25, color: "#d8d1c5", mat: "plinth" },
       geometry: { type: "Polygon", coordinates: [toLLRing(lotPts)] },
     });
 
@@ -340,18 +376,18 @@ function buildBuildingFeatures(
         const slab = Math.min(0.42, (last.z1 - first.z0) * 0.14);
         features.push({
           type: "Feature",
-          properties: { base: first.z0, top: last.z1 - slab, color: glassColor },
+          properties: { base: first.z0, top: last.z1 - slab, color: glassColor, mat: "glass" },
           geometry: { type: "Polygon", coordinates: [ring] },
         });
         features.push({
           type: "Feature",
-          properties: { base: last.z1 - slab, top: last.z1, color: SLAB_LIGHT },
+          properties: { base: last.z1 - slab, top: last.z1, color: SLAB_LIGHT, mat: "slab" },
           geometry: { type: "Polygon", coordinates: [ring] },
         });
       }
       features.push({
         type: "Feature",
-        properties: { base: actualH, top: actualH + 2.2, color: ROOF_DARK },
+        properties: { base: actualH, top: actualH + 2.2, color: ROOF_DARK, mat: "roof" },
         geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(topPlate, 0.58))] },
       });
     } else if (actualH >= 9.6) {
@@ -360,22 +396,23 @@ function buildBuildingFeatures(
       for (let i = 0; i < floorPlates.length; i++) {
         const fp = floorPlates[i];
         const ring = toLLRing(fp.pts);
-        const color = i === 0 ? "#5e646e" : wallColor;
+        const color = i === 0 ? "#5a606b" : wallColor;
+        const mat = i === 0 ? "glass" : "terracotta";
         const slab = 0.28;
         features.push({
           type: "Feature",
-          properties: { base: Math.max(0.25, fp.z0), top: fp.z1 - slab, color },
+          properties: { base: Math.max(0.25, fp.z0), top: fp.z1 - slab, color, mat },
           geometry: { type: "Polygon", coordinates: [ring] },
         });
         features.push({
           type: "Feature",
-          properties: { base: fp.z1 - slab, top: fp.z1, color: SLAB_LIGHT },
+          properties: { base: fp.z1 - slab, top: fp.z1, color: SLAB_LIGHT, mat: "slab" },
           geometry: { type: "Polygon", coordinates: [ring] },
         });
       }
       features.push({
         type: "Feature",
-        properties: { base: actualH, top: actualH + 1.8, color: ROOF_DARK },
+        properties: { base: actualH, top: actualH + 1.8, color: ROOF_DARK, mat: "roof" },
         geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(topPlate, 0.45))] },
       });
     } else {
@@ -384,18 +421,18 @@ function buildBuildingFeatures(
       for (const fp of floorPlates) {
         features.push({
           type: "Feature",
-          properties: { base: Math.max(0.25, fp.z0), top: fp.z1, color: wallColor },
+          properties: { base: Math.max(0.25, fp.z0), top: fp.z1, color: wallColor, mat: "stucco" },
           geometry: { type: "Polygon", coordinates: [toLLRing(fp.pts)] },
         });
       }
       features.push({
         type: "Feature",
-        properties: { base: actualH, top: actualH + 1.1, color: roofColor },
+        properties: { base: actualH, top: actualH + 1.1, color: roofColor, mat: "roof" },
         geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(topPlate, 0.85))] },
       });
       features.push({
         type: "Feature",
-        properties: { base: actualH + 1.1, top: actualH + 2.0, color: roofColor },
+        properties: { base: actualH + 1.1, top: actualH + 2.0, color: roofColor, mat: "roof" },
         geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(topPlate, 0.55))] },
       });
     }
@@ -573,37 +610,28 @@ function buildRoadFeatures(roads: Road[]): FeatureCollection<LineString> {
   };
 }
 
-// Distant 360-degree skyline & urban transition fabric along the horizon (440m - 960m radius),
+// Distant 360-degree skyline silhouette towers along the horizon (520m - 840m radius),
 // capped by the same HEIGHT_CAP_M (80 m) and stepped at HIGH_RISE_HEIGHT_M (23 m) when active.
 function buildHorizonSkyline(centerPt: Pt, disabledRules: ReadonlySet<RuleId>): Feature<Polygon>[] {
   const features: Feature<Polygon>[] = [];
-  const count = 160;
+  const count = 40;
   const maxH = disabledRules.has("HEIGHT_CAP") ? MAX_SEARCH_HEIGHT_M : RULES.HEIGHT_CAP_M;
   const floorM = RULES.FLOOR_TO_FLOOR_M;
   for (let i = 0; i < count; i++) {
-    const ringLayer = i % 3;
-    const ang = (i * 2 * Math.PI) / count + hash2D(i, 7.1) * 0.06;
-    const rad =
-      (ringLayer === 0 ? 440 : ringLayer === 1 ? 560 : 710) +
-      hash2D(i * 1.9, 3.3) * (ringLayer === 0 ? 110 : 210);
+    const ang = (i * 2 * Math.PI) / count + hash2D(i, 7.1) * 0.12;
+    const rad = 520 + hash2D(i * 1.9, 3.3) * 300;
     const cx = centerPt.x + Math.cos(ang) * rad;
     const cy = centerPt.y + Math.sin(ang) * rad;
-    const w = 22 + hash2D(cx, cy) * 34;
-    const d = 18 + hash2D(cy, cx) * 28;
-    const rawH =
-      ringLayer === 0
-        ? 9.6 + Math.floor(hash2D(i * 3.7, rad) * 10) * floorM // mid-rise urban infill transition
-        : 22.4 + Math.floor(hash2D(i * 3.7, rad) * 19) * floorM; // skyline towers
+    const w = 26 + hash2D(cx, cy) * 28;
+    const d = 22 + hash2D(cy, cx) * 24;
+    const rawH = 25.6 + Math.floor(hash2D(i * 3.7, rad) * 18) * floorM;
     const h = Math.min(rawH, maxH);
-    const color =
-      ringLayer === 0 && i % 2 === 0
-        ? WARM_STUCCO_COLORS[i % WARM_STUCCO_COLORS.length]
-        : SKYLINE_COLORS[i % SKYLINE_COLORS.length];
+    const color = SKYLINE_COLORS[i % SKYLINE_COLORS.length];
     const body = orientedRect(cx, cy, w, d, ang);
     const podiumTop = Math.min(h, RULES.HIGH_RISE_HEIGHT_M);
     features.push({
       type: "Feature",
-      properties: { base: 0, top: podiumTop, color },
+      properties: { base: 0, top: podiumTop, color, mat: "skyline" },
       geometry: { type: "Polygon", coordinates: [toLLRing(body)] },
     });
     if (h > podiumTop) {
@@ -611,7 +639,7 @@ function buildHorizonSkyline(centerPt: Pt, disabledRules: ReadonlySet<RuleId>): 
       const upperScale = disabledRules.has("SIDE_REAR_SETBACK") ? 1.0 : 0.72;
       features.push({
         type: "Feature",
-        properties: { base: podiumTop, top: h, color: "#657f94" },
+        properties: { base: podiumTop, top: h, color: "#657d92", mat: "glass" },
         geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(body, upperScale))] },
       });
     }
@@ -913,12 +941,22 @@ function scatterTreesAndBushes(
 // seamlessly fills the surrounding aerial horizon without overlapping real features or the plot.
 function buildMergedCityData(centerPt: Pt, plotPoly: Pt[] | null, realSite: SiteData | null): SiteData {
   const hasReal = realSite !== null && (realSite.buildings.length > 0 || realSite.roads.length > 0);
-  const buildings: Building[] = hasReal ? [...realSite!.buildings] : [];
+  const allRealBuildings: Building[] = hasReal ? [...realSite!.buildings] : [];
+  const realBuildingPolys = allRealBuildings.filter((b) => b.coords.length >= 3).map((b) => llToPtRing(b.coords));
+  // Clear any real OSM building that overlaps the user's plot so the plot never clips through an existing structure.
+  const buildings: Building[] = plotPoly
+    ? allRealBuildings.filter((b) => {
+        if (b.coords.length < 3) return false;
+        const pts = llToPtRing(b.coords);
+        return !polysOverlap(pts, plotPoly);
+      })
+    : [...allRealBuildings];
   const roads: Road[] = hasReal ? [...realSite!.roads] : [];
   const greens: GreenArea[] = hasReal ? [...(realSite!.greens ?? [])] : [];
-  const trees: { kind: "tree"; coord: LL }[] = hasReal ? [...(realSite!.trees ?? [])] : [];
+  const trees: { kind: "tree"; coord: LL }[] = hasReal
+    ? (realSite!.trees ?? []).filter((t) => !plotPoly || !pointInPoly(lonLatToUtm47N(t.coord), plotPoly))
+    : [];
 
-  const realBuildingPolys = buildings.filter((b) => b.coords.length >= 3).map((b) => llToPtRing(b.coords));
   const realRoadPolys = roads.map((r) => llToPtRing(r.coords));
 
   // Bounding box of real site so procedural streets/blocks surround it cleanly
@@ -986,7 +1024,7 @@ function buildMergedCityData(centerPt: Pt, plotPoly: Pt[] | null, realSite: Site
           { x: bx + 22, y: by + 22 },
           { x: bx - 22, y: by + 22 },
         ];
-        if (plotPoly && parkPts.some((p) => pointInPoly(p, plotPoly))) continue;
+        if (plotPoly && polysOverlap(parkPts, plotPoly)) continue;
         if (parkPts.some((p) => insideAnyPoly(p, realBuildingPolys) || nearAnyRoad(p, realRoadPolys, 8))) continue;
         greens.push({ kind: "green", coords: parkPts.map(utm47NToLonLat), name: "City Park" });
         for (let tx = -12; tx <= 12; tx += 12) {
@@ -1013,7 +1051,7 @@ function buildMergedCityData(centerPt: Pt, plotPoly: Pt[] | null, realSite: Site
           { x: bx + s.dx + rx, y: by + s.dy + ry },
           { x: bx + s.dx - rx, y: by + s.dy + ry },
         ];
-        if (plotPoly && pts.some((p) => pointInPoly(p, plotPoly))) continue;
+        if (plotPoly && polysOverlap(pts, plotPoly)) continue;
         if (pts.some((p) => insideAnyPoly(p, realBuildingPolys) || nearAnyRoad(p, realRoadPolys, 8))) continue;
         buildings.push({
           kind: "building",
@@ -1047,86 +1085,78 @@ export function buildCityScene(opts: {
   center: LL;
   buildingType?: BuildingType;
   disabledRules?: ReadonlySet<RuleId>;
-  seed?: number;
   preserveRealContext?: boolean;
 }): CitySceneFCs {
-  const prevSeed = activeSeed;
-  activeSeed = opts.seed ?? 0;
-  try {
-    const plotPts = opts.plotRing ? llToPtRing(opts.plotRing) : null;
-    const centerPt = plotPts ? polyCentroid(plotPts) : lonLatToUtm47N(opts.center);
-    const buildingType = opts.buildingType ?? "condo";
-    const disabledRules = opts.disabledRules ?? new Set<RuleId>();
-    const useRealBangkok = Boolean(
-      opts.preserveRealContext && opts.site && opts.site.buildings.length > 0,
-    );
+  const plotPts = opts.plotRing ? llToPtRing(opts.plotRing) : null;
+  // Keep the entire surrounding city geographically fixed to opts.center so moving the plot never drifts the city.
+  const centerPt = lonLatToUtm47N(opts.center);
+  const buildingType = opts.buildingType ?? "condo";
+  const disabledRules = opts.disabledRules ?? new Set<RuleId>();
+  const useRealBangkok = Boolean(opts.preserveRealContext && opts.site && opts.site.buildings.length > 0);
 
-    const data = useRealBangkok
-      ? {
-          buildings: opts.site!.buildings,
-          roads: opts.site!.roads,
-          greens: opts.site!.greens ?? [],
-          waters: opts.site!.waters ?? [],
-          elevatedRails: opts.site!.elevatedRails ?? [],
-          trees: opts.site!.trees ?? [],
-        }
-      : buildMergedCityData(centerPt, plotPts, opts.site);
+  const data = useRealBangkok
+    ? {
+        buildings: opts.site!.buildings,
+        roads: opts.site!.roads,
+        greens: opts.site!.greens ?? [],
+        waters: opts.site!.waters ?? [],
+        elevatedRails: opts.site!.elevatedRails ?? [],
+        trees: opts.site!.trees ?? [],
+      }
+    : buildMergedCityData(centerPt, plotPts, opts.site);
 
-    const buildingPolys = data.buildings.filter((b) => b.coords.length >= 3).map((b) => llToPtRing(b.coords));
-    const roadPolys = data.roads.map((r) => llToPtRing(r.coords));
-    const { grass, syntheticGreens } = useRealBangkok
-      ? {
-          grass: {
-            type: "FeatureCollection" as const,
-            features: [
-              ...(data.greens ?? []).filter((g) => g.coords.length >= 3).map((g) => ({
-                type: "Feature" as const,
-                properties: { base: 0.05, top: 0.22, color: "#5e9c3e", name: g.name ?? "" },
-                geometry: { type: "Polygon" as const, coordinates: [closeLLRing(g.coords)] },
-              })),
-              ...(plotPts && plotPts.length >= 3
-                ? [{
-                    type: "Feature" as const,
-                    properties: { base: 0, top: 0.22, color: "#84c956", name: "plot-lawn" },
-                    geometry: { type: "Polygon" as const, coordinates: [toLLRing(plotPts)] },
-                  }]
-                : []),
-            ],
-          },
-          syntheticGreens: [] as GreenArea[],
-        }
-      : buildGrassFeatures(data.greens ?? [], buildingPolys, roadPolys, centerPt, plotPts);
-    const allGreens = [...(data.greens ?? []), ...syntheticGreens];
-
-    const explicitTrees = (data.trees ?? []).map((t) => ({ pt: lonLatToUtm47N(t.coord) }));
-    const { trees, bushes } = scatterTreesAndBushes(data.roads, allGreens, buildingPolys, centerPt, plotPts, explicitTrees);
-    const { traffic, crosswalks, streetlights } = buildRoadLifeFeatures(data.roads, centerPt, plotPts);
-
-    const buildingsFC = useRealBangkok
-      ? buildRealBangkokBuildings(data.buildings, plotPts)
-      : {
+  const buildingPolys = data.buildings.filter((b) => b.coords.length >= 3).map((b) => llToPtRing(b.coords));
+  const roadPolys = data.roads.map((r) => llToPtRing(r.coords));
+  const { grass, syntheticGreens } = useRealBangkok
+    ? {
+        grass: {
           type: "FeatureCollection" as const,
           features: [
-            ...buildBuildingFeatures(data.buildings, data.roads, centerPt, buildingType, disabledRules).features,
-            ...buildHorizonSkyline(centerPt, disabledRules),
+            ...(data.greens ?? []).filter((g) => g.coords.length >= 3).map((g) => ({
+              type: "Feature" as const,
+              properties: { base: 0.05, top: 0.22, color: "#5e9c3e", name: g.name ?? "" },
+              geometry: { type: "Polygon" as const, coordinates: [closeLLRing(g.coords)] },
+            })),
+            ...(plotPts && plotPts.length >= 3
+              ? [{
+                  type: "Feature" as const,
+                  properties: { base: 0, top: 0.22, color: "#84c956", name: "plot-lawn" },
+                  geometry: { type: "Polygon" as const, coordinates: [toLLRing(plotPts)] },
+                }]
+              : []),
           ],
-        };
+        },
+        syntheticGreens: [] as GreenArea[],
+      }
+    : buildGrassFeatures(data.greens ?? [], buildingPolys, roadPolys, centerPt, plotPts);
+  const allGreens = [...(data.greens ?? []), ...syntheticGreens];
 
-    return {
-      buildings: buildingsFC,
-      roads: buildRoadFeatures(data.roads),
-      grass,
-      waters: buildWaterFeatures(data.waters ?? []),
-      elevatedRails: buildElevatedRailFeatures(data.elevatedRails ?? []),
-      trees: buildTreeFeatures(trees),
-      vehicles: buildTrafficFC(traffic, 0),
-      traffic,
-      crosswalks,
-      props: { type: "FeatureCollection", features: [...bushes.features, ...streetlights.features] },
-    };
-  } finally {
-    activeSeed = prevSeed;
-  }
+  const explicitTrees = (data.trees ?? []).map((t) => ({ pt: lonLatToUtm47N(t.coord) }));
+  const { trees, bushes } = scatterTreesAndBushes(data.roads, allGreens, buildingPolys, centerPt, plotPts, explicitTrees);
+  const { traffic, crosswalks, streetlights } = buildRoadLifeFeatures(data.roads, centerPt, plotPts);
+
+  const buildingsFC = useRealBangkok
+    ? buildRealBangkokBuildings(data.buildings, plotPts)
+    : {
+        type: "FeatureCollection" as const,
+        features: [
+          ...buildBuildingFeatures(data.buildings, data.roads, centerPt, buildingType, disabledRules).features,
+          ...buildHorizonSkyline(centerPt, disabledRules),
+        ],
+      };
+
+  return {
+    buildings: buildingsFC,
+    roads: buildRoadFeatures(data.roads),
+    grass,
+    waters: buildWaterFeatures(data.waters ?? []),
+    elevatedRails: buildElevatedRailFeatures(data.elevatedRails ?? []),
+    trees: buildTreeFeatures(trees),
+    vehicles: buildTrafficFC(traffic, 0),
+    traffic,
+    crosswalks,
+    props: { type: "FeatureCollection", features: [...bushes.features, ...streetlights.features] },
+  };
 }
 
 export function buildDesignScene(
@@ -1141,7 +1171,8 @@ export function buildDesignScene(
   }
 
   const isA = design.id === "A";
-  const facadeColor = isA ? "#2b7a78" : "#c76f34";
+  const facadeColor = isA ? "#3a7d84" : "#cc7a4b";
+  const facadeMat = isA ? "glass" : "terracotta";
   const features: Feature<Polygon>[] = [];
 
   for (let fi = 0; fi < design.floors.length; fi++) {
@@ -1154,19 +1185,19 @@ export function buildDesignScene(
       const rings = [p.outer, ...p.holes].map((r) => toLLRing(r));
       features.push({
         type: "Feature",
-        properties: { id: design.id, base: f.zBottomM, top: facadeTop, color: facadeColor },
+        properties: { id: design.id, base: f.zBottomM, top: facadeTop, color: facadeColor, mat: facadeMat },
         geometry: { type: "Polygon", coordinates: rings },
       });
       features.push({
         type: "Feature",
-        properties: { id: design.id, base: facadeTop, top: f.zTopM, color: SLAB_LIGHT },
+        properties: { id: design.id, base: facadeTop, top: f.zTopM, color: SLAB_LIGHT, mat: "slab" },
         geometry: { type: "Polygon", coordinates: rings },
       });
       if (isTop && p.outer.length >= 3) {
         const crown = scalePolyFromCentroid(p.outer, 0.55);
         features.push({
           type: "Feature",
-          properties: { id: design.id, base: f.zTopM, top: f.zTopM + 1.6, color: ROOF_DARK },
+          properties: { id: design.id, base: f.zTopM, top: f.zTopM + 1.6, color: ROOF_DARK, mat: "roof" },
           geometry: { type: "Polygon", coordinates: [toLLRing(crown)] },
         });
       }
