@@ -13,6 +13,7 @@ import {
 import { area as polyArea, type Pt } from "../geometry/areas";
 import { lonLatToUtm47N, utm47NToLonLat } from "../geometry/projection";
 import { RULES } from "../rules/table";
+import { DEFAULT_ROAD_WIDTH_M } from "../state/model";
 import type { Building, ElevatedRail, GreenArea, Road, SiteData, WaterArea } from "../site/overpass";
 import type { LL } from "../state/model";
 
@@ -473,10 +474,50 @@ function normalizeOsmColor(raw: string | null | undefined): string | null {
 
 // Build real Bangkok OSM buildings preserving exact footprints, true heights (including 100m+ Sukhumvit towers),
 // building:part min_height overhangs, and OSM colours. Skips buildings overlapping the user's drawn plot.
+// Distance from point p to segment ab in local metres.
+function distToSeg(p: Pt, a: Pt, b: Pt): number {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 === 0 ? 0 : Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2));
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}
+
+// K01 sky plane per context building: height ≤ SKY_PLANE_RATIO × (W + d), with W the nearest road's width and
+// d the distance from the building face nearest that road to the road edge. Computed once per site (plot-independent).
+const skyCapCache = new WeakMap<SiteData, Map<Building, number>>();
+function skyPlaneCapsFor(site: SiteData): Map<Building, number> {
+  const cached = skyCapCache.get(site);
+  if (cached) return cached;
+  const roadLines = site.roads.map((r) => ({ pts: r.coords.map(lonLatToUtm47N), w: r.widthM ?? DEFAULT_ROAD_WIDTH_M }));
+  const caps = new Map<Building, number>();
+  for (const b of site.buildings) {
+    if (b.coords.length < 3) continue;
+    // Measure from the building face nearest the road (its vertices), not its centre.
+    const corners = b.coords.map(lonLatToUtm47N);
+    let best = Infinity;
+    let bestW = DEFAULT_ROAD_WIDTH_M;
+    for (const r of roadLines) {
+      for (let i = 0; i + 1 < r.pts.length; i++) {
+        for (const c of corners) {
+          const d = distToSeg(c, r.pts[i], r.pts[i + 1]);
+          if (d < best) { best = d; bestW = r.w; }
+        }
+      }
+    }
+    if (Number.isFinite(best)) {
+      const d = Math.max(0, best - bestW / 2);
+      caps.set(b, RULES.SKY_PLANE_RATIO * (bestW + d));
+    }
+  }
+  skyCapCache.set(site, caps);
+  return caps;
+}
+
 function buildRealBangkokBuildings(
   buildings: Building[],
   plotPts: Pt[] | null,
   heightCapM: number | null,
+  skyCaps: Map<Building, number>,
 ): FeatureCollection<Polygon> {
   const features: Feature<Polygon>[] = [];
 
@@ -495,7 +536,8 @@ function buildRealBangkokBuildings(
     const seed = hash2D(c.x * 0.07, c.y * 0.09);
     const baseH = Math.max(0, b.minHeightM ?? 0);
     // Context buildings follow the zone height cap (sources/rules.md via RULES.HEIGHT_CAP_M); the plot envelope is unchanged.
-    const topH = Math.max(baseH + 2.8, heightCapM === null ? b.heightM : Math.min(b.heightM, heightCapM));
+    const skyCap = skyCaps.get(b) ?? Infinity;
+    const topH = Math.max(baseH + 2.8, Math.min(b.heightM, heightCapM ?? Infinity, skyCap));
     const totalH = topH - baseH;
     const ring = toLLRing(openPts);
     const osmColor = normalizeOsmColor(b.colour);
@@ -1174,7 +1216,7 @@ export function buildCityScene(opts: {
   const { traffic, crosswalks, streetlights } = buildRoadLifeFeatures(data.roads, centerPt, plotPts);
 
   const buildingsFC = useRealBangkok
-    ? buildRealBangkokBuildings(data.buildings, plotPts, disabledRules.has("HEIGHT_CAP") ? null : RULES.HEIGHT_CAP_M)
+    ? buildRealBangkokBuildings(data.buildings, plotPts, disabledRules.has("HEIGHT_CAP") ? null : RULES.HEIGHT_CAP_M, disabledRules.has("SKY_PLANE") ? new Map() : skyPlaneCapsFor(opts.site!))
     : {
         type: "FeatureCollection" as const,
         features: [

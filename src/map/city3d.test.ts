@@ -229,4 +229,20 @@ describe("city3d polygon 3D scene", () => {
     // Building overlapping the drawn plot was skipped (only the 165m tower's podium/shaft/crown remain)
     expect(scene.buildings.features.length).toBeLessThanOrEqual(3);
   });
+  it("K01 sky plane limits a tall building beside a narrow road", () => {
+    const c = lonLatToUtm47N(CENTER);
+    // Road centreline at x = c.x, width 12 m. Tower face sits 6 m from the centreline, so d = 0 and cap = 2 × 12 = 24 m.
+    const towerPts = [
+      { x: c.x + 6, y: c.y - 10 }, { x: c.x + 16, y: c.y - 10 }, { x: c.x + 16, y: c.y + 10 }, { x: c.x + 6, y: c.y + 10 },
+    ];
+    const roadPts = [{ x: c.x, y: c.y - 100 }, { x: c.x, y: c.y + 100 }];
+    const site = {
+      buildings: [{ kind: "building" as const, coords: [...towerPts, towerPts[0]].map(utm47NToLonLat), heightM: 165, heightSource: "tag" as const }],
+      roads: [{ kind: "road" as const, coords: roadPts.map(utm47NToLonLat), name: null, widthM: 12, widthSource: "tag" as const, highway: "residential" }],
+      greens: [], waters: [], elevatedRails: [], trees: [],
+    };
+    const scene = buildCityScene({ site, plotRing: null, center: CENTER, preserveRealContext: true });
+    const maxTop = Math.max(...scene.buildings.features.map((f) => Number(f.properties?.top ?? 0)));
+    expect(maxTop).toBeLessThanOrEqual(RULES.SKY_PLANE_RATIO * 12 + 3.5);
+  });
 });
