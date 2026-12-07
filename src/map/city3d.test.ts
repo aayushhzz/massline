@@ -245,4 +245,16 @@ describe("city3d polygon 3D scene", () => {
     const maxTop = Math.max(...scene.buildings.features.map((f) => Number(f.properties?.top ?? 0)));
     expect(maxTop).toBeLessThanOrEqual(RULES.SKY_PLANE_RATIO * 12 + 3.5);
   });
+  it("removes a context building whose footprint overlaps the plot, even when its centre is outside", () => {
+    const c = lonLatToUtm47N(CENTER);
+    // Building spans x c+15..c+55 (centre c+35). Plot spans x c-20..c+20, so they overlap on x c+15..c+20 only.
+    const bPts = [{ x: c.x + 15, y: c.y - 20 }, { x: c.x + 55, y: c.y - 20 }, { x: c.x + 55, y: c.y + 20 }, { x: c.x + 15, y: c.y + 20 }];
+    const plotPts = [{ x: c.x - 20, y: c.y - 20 }, { x: c.x + 20, y: c.y - 20 }, { x: c.x + 20, y: c.y + 20 }, { x: c.x - 20, y: c.y + 20 }];
+    const site = {
+      buildings: [{ kind: "building" as const, coords: [...bPts, bPts[0]].map(utm47NToLonLat), heightM: 30, heightSource: "tag" as const }],
+      roads: [], greens: [], waters: [], elevatedRails: [], trees: [],
+    };
+    const scene = buildCityScene({ site, plotRing: plotPts.map(utm47NToLonLat), center: CENTER, preserveRealContext: true });
+    expect(scene.buildings.features.length).toBe(0);
+  });
 });

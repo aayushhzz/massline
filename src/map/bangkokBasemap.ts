@@ -2,7 +2,6 @@
 // Uses OpenMapTiles vector tiles from https://tiles.openfreemap.org/planet for all of Bangkok:
 // Chao Phraya River, khlongs, parks, roads, transit lines, and 3D extruded buildings (render_height).
 import type { StyleSpecification, Map as MaplibreMap } from "maplibre-gl";
-import type { BBox } from "../site/overpass";
 import { TIME_PRESETS, type TimeOfDay } from "./stylized3d";
 
 export const OPENFREEMAP_TILEJSON = "https://tiles.openfreemap.org/planet";
@@ -182,31 +181,6 @@ export function createBangkokMapStyle(offlineOnly = false): StyleSpecification {
           "line-dasharray": [2, 1.2],
         },
       },
-      {
-        // Real Bangkok city-wide 3D extruded buildings from OpenFreeMap (OpenMapTiles render_height).
-        // Clipped dynamically outside the Three.js PBR near-field bbox to prevent any z-fighting.
-        id: "bkk-3d-buildings",
-        type: "fill-extrusion",
-        source: "openfreemap",
-        "source-layer": "building",
-        minzoom: 13.5,
-        paint: {
-          "fill-extrusion-color": [
-            "interpolate", ["linear"],
-            ["coalesce", ["get", "render_height"], 10],
-            0, p.buildingLow,
-            18, p.buildingMid,
-            45, p.buildingHigh,
-          ],
-          "fill-extrusion-height": [
-            "interpolate", ["linear"], ["zoom"],
-            13.5, 0,
-            14.2, ["coalesce", ["get", "render_height"], 10],
-          ],
-          "fill-extrusion-base": ["coalesce", ["get", "render_min_height"], 0],
-          "fill-extrusion-opacity": p.buildingOpacity,
-        },
-      },
     ],
   };
 }
@@ -223,42 +197,4 @@ export function applyBasemapTime(map: MaplibreMap, time: TimeOfDay) {
   if (map.getLayer("bkk-road-major")) map.setPaintProperty("bkk-road-major", "line-color", p.roadMajor);
   if (map.getLayer("bkk-road-motorway")) map.setPaintProperty("bkk-road-motorway", "line-color", p.roadMotorway);
   if (map.getLayer("bkk-rail")) map.setPaintProperty("bkk-rail", "line-color", p.rail);
-  if (map.getLayer("bkk-3d-buildings")) {
-    map.setPaintProperty("bkk-3d-buildings", "fill-extrusion-color", [
-      "interpolate", ["linear"],
-      ["coalesce", ["get", "render_height"], 10],
-      0, p.buildingLow,
-      18, p.buildingMid,
-      45, p.buildingHigh,
-    ]);
-    map.setPaintProperty("bkk-3d-buildings", "fill-extrusion-opacity", p.buildingOpacity);
-  }
-}
-
-/**
- * Exclude OpenFreeMap 3D buildings inside the high-detail Three.js PBR near-field bbox
- * so there is zero z-fighting between near-field PBR buildings and city-wide 3D horizon buildings.
- */
-export function setOpenFreeMapNearFieldClip(map: MaplibreMap, box: BBox | null) {
-  if (!map.getLayer("bkk-3d-buildings")) return;
-  if (!box) {
-    map.setFilter("bkk-3d-buildings", null);
-    return;
-  }
-  const clipPoly = {
-    type: "Polygon" as const,
-    coordinates: [[
-      [box.west, box.south],
-      [box.east, box.south],
-      [box.east, box.north],
-      [box.west, box.north],
-      [box.west, box.south],
-    ]],
-  };
-  map.setFilter("bkk-3d-buildings", ["!", ["within", clipPoly]]);
-}
-
-export function setOpenFreeMap3DVisible(map: MaplibreMap, visible: boolean) {
-  if (!map.getLayer("bkk-3d-buildings")) return;
-  map.setLayoutProperty("bkk-3d-buildings", "visibility", visible ? "visible" : "none");
 }

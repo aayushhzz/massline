@@ -11,7 +11,7 @@ import { type EnvelopeResult, type BuildingType, type RuleId, sideSetbackAt } fr
 import { setSourceData, type SourceLike } from "./map/source";
 import { buildCityScene, buildDesignScene, buildTrafficFC, type TrafficAgent } from "./map/city3d";
 import { createStylized3DLayer, type LookMode } from "./map/stylized3d";
-import { applyBasemapTime, createBangkokMapStyle, setOpenFreeMap3DVisible, setOpenFreeMapNearFieldClip } from "./map/bangkokBasemap";
+import { applyBasemapTime, createBangkokMapStyle } from "./map/bangkokBasemap";
 import {
   CINEMATIC_PRESETS,
   DEFAULT_SIM_MINUTES,
@@ -51,7 +51,6 @@ let recomputeMs = 0;
 let site: SiteData | null = null;
 let siteBox: BBox | null = null;
 let siteStatus = "Offline fallback ready";
-let show3DHorizon = true;
 let show3DWater = true;
 let lastCityExtras: { waters?: FeatureCollection<Polygon>; elevatedRails?: FeatureCollection<LineString> } | null = null;
 let dragIndex: number | null = null;
@@ -475,20 +474,6 @@ function roadLinesFC(ring: LL[], roads: Model["roads"]): FeatureCollection<LineS
   };
 }
 
-function siteBounds(data: SiteData | null): BBox | null {
-  if (!data || data.buildings.length === 0) return null;
-  let south = Infinity, north = -Infinity, west = Infinity, east = -Infinity;
-  for (const b of data.buildings) {
-    for (const p of b.coords) {
-      if (p.lat < south) south = p.lat;
-      if (p.lat > north) north = p.lat;
-      if (p.lon < west) west = p.lon;
-      if (p.lon > east) east = p.lon;
-    }
-  }
-  return Number.isFinite(south) ? { south, north, west, east } : null;
-}
-
 // ---------- site loading (reuses the loaded box while the plot stays inside it) ----------
 function contains(outer: BBox, inner: BBox) {
   return outer.south <= inner.south && outer.north >= inner.north && outer.west <= inner.west && outer.east >= inner.east;
@@ -504,7 +489,6 @@ function ensureSite(ring: LL[]) {
     .then((res) => {
       if (!siteBox || bboxKey(siteBox) !== key) return; // a newer box replaced this one
       site = res.data;
-      if (!IS_TEST && mapReady) setOpenFreeMapNearFieldClip(map, siteBounds(site));
       const srcName: Record<string, string> = { network: "live Overpass", cache: "cached", memory: "cached", fallback: "offline fallback" };
       siteStatus = `${res.data.buildings.length} buildings, ${res.data.roads.length} roads (${srcName[res.source]}).`;
       renderCityContext();
@@ -690,20 +674,12 @@ function renderPanel() {
         ${RULE_IDS.map((r) => ruleRow(r)).join("")}
       </details>
     </section>
-    <label class="row"><input type="checkbox" id="toggle-horizon-3d" ${show3DHorizon ? "checked" : ""}> City-wide Bangkok 3D skyline (OpenFreeMap)</label>
     <label class="row"><input type="checkbox" id="toggle-water-3d" ${show3DWater ? "checked" : ""}> 3D water strips (canals)</label>
     <div class="panel-foot">
       <span>${siteStatus}</span>
       <button id="export-site" ${site ? "" : "disabled"}>Export</button>
     </div>`;
 
-  const horizonCb = document.getElementById("toggle-horizon-3d") as HTMLInputElement | null;
-  if (horizonCb) {
-    horizonCb.onchange = () => {
-      show3DHorizon = horizonCb.checked;
-      if (mapReady) setOpenFreeMap3DVisible(map, show3DHorizon);
-    };
-  }
   const waterCb = document.getElementById("toggle-water-3d") as HTMLInputElement | null;
   if (waterCb) {
     waterCb.onchange = () => {

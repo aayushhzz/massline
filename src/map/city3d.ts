@@ -528,7 +528,7 @@ function buildRealBangkokBuildings(
     if (openPts.length < 3) continue;
 
     const c = polyCentroid(openPts);
-    if (plotPts && plotPts.length >= 3 && pointInPoly(c, plotPts)) continue;
+    if (plotPts && plotPts.length >= 3 && polysOverlap(openPts, plotPts)) continue;
 
     const footprintArea = polyArea(openPts);
     if (footprintArea < 12) continue;
