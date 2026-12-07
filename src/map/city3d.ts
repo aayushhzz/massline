@@ -502,7 +502,7 @@ function buildRealBangkokBuildings(
       const partColor = osmColor ?? (topH >= 28 ? BKK_TOWER_COLORS[Math.floor(seed * BKK_TOWER_COLORS.length)] : BKK_CONDO_COLORS[Math.floor(seed * BKK_CONDO_COLORS.length)]);
       features.push({
         type: "Feature",
-        properties: { base: baseH, top: topH, color: partColor },
+        properties: { base: baseH, top: topH, color: partColor, mat: topH >= 28 ? "glass" : "stucco" },
         geometry: { type: "Polygon", coordinates: [ring] },
       });
       continue;
@@ -514,18 +514,18 @@ function buildRealBangkokBuildings(
       const podiumH = Math.min(9.6, topH * 0.22);
       features.push({
         type: "Feature",
-        properties: { base: 0, top: podiumH, color: "#686e78" },
+        properties: { base: 0, top: podiumH, color: "#686e78", mat: "plinth" },
         geometry: { type: "Polygon", coordinates: [ring] },
       });
       features.push({
         type: "Feature",
-        properties: { base: podiumH, top: topH, color: towerColor },
+        properties: { base: podiumH, top: topH, color: towerColor, mat: "glass" },
         geometry: { type: "Polygon", coordinates: [ring] },
       });
       if (footprintArea > 180) {
         features.push({
           type: "Feature",
-          properties: { base: topH, top: topH + Math.min(3.5, totalH * 0.04), color: ROOF_DARK },
+          properties: { base: topH, top: topH + Math.min(3.5, totalH * 0.04), color: ROOF_DARK, mat: "roof" },
           geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(openPts, 0.56))] },
         });
       }
@@ -534,18 +534,18 @@ function buildRealBangkokBuildings(
       const condoColor = osmColor ?? BKK_CONDO_COLORS[Math.floor(seed * BKK_CONDO_COLORS.length)];
       features.push({
         type: "Feature",
-        properties: { base: 0, top: 3.6, color: "#646972" },
+        properties: { base: 0, top: 3.6, color: "#646972", mat: "plinth" },
         geometry: { type: "Polygon", coordinates: [ring] },
       });
       features.push({
         type: "Feature",
-        properties: { base: 3.6, top: topH, color: condoColor },
+        properties: { base: 3.6, top: topH, color: condoColor, mat: "stucco" },
         geometry: { type: "Polygon", coordinates: [ring] },
       });
       if (footprintArea > 120) {
         features.push({
           type: "Feature",
-          properties: { base: topH, top: topH + 1.6, color: ROOF_DARK },
+          properties: { base: topH, top: topH + 1.6, color: ROOF_DARK, mat: "roof" },
           geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(openPts, 0.45))] },
         });
       }
@@ -554,13 +554,13 @@ function buildRealBangkokBuildings(
       const wallColor = osmColor ?? BKK_SHOPHOUSE_COLORS[Math.floor(seed * BKK_SHOPHOUSE_COLORS.length)];
       features.push({
         type: "Feature",
-        properties: { base: 0, top: topH, color: wallColor },
+        properties: { base: 0, top: topH, color: wallColor, mat: "stucco" },
         geometry: { type: "Polygon", coordinates: [ring] },
       });
       if (seed > 0.45 && footprintArea > 45 && footprintArea < 800) {
         features.push({
           type: "Feature",
-          properties: { base: topH, top: topH + 1.0, color: seed > 0.72 ? ROOF_TERRA : ROOF_DARK },
+          properties: { base: topH, top: topH + 1.0, color: seed > 0.72 ? ROOF_TERRA : ROOF_DARK, mat: "roof" },
           geometry: { type: "Polygon", coordinates: [toLLRing(scalePolyFromCentroid(openPts, 0.86))] },
         });
       }

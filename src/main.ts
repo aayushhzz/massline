@@ -803,6 +803,51 @@ function prefillFromOsm(edge: number) {
   }
 }
 
+// Wire Floating Top-Left City Clock & Interactive Time Controls
+const timeSlider = document.getElementById("time-slider") as HTMLInputElement | null;
+if (timeSlider) {
+  timeSlider.onpointerdown = () => { isScrubbingTime = true; };
+  const endScrub = () => { isScrubbingTime = false; };
+  timeSlider.onpointerup = endScrub;
+  timeSlider.onpointercancel = endScrub;
+  timeSlider.onblur = endScrub;
+  timeSlider.onchange = endScrub;
+  timeSlider.oninput = () => applySimTime(Number(timeSlider.value), true);
+}
+const timePlay = document.getElementById("time-play");
+if (timePlay) {
+  timePlay.onclick = () => {
+    simPlaying = !simPlaying;
+    applySimTime(simMinutes, true);
+  };
+}
+const timeSpeed = document.getElementById("time-speed");
+if (timeSpeed) {
+  timeSpeed.onclick = () => {
+    simSpeedIdx = (simSpeedIdx + 1) % SPEED_STEPS.length;
+    if (!simPlaying) simPlaying = true;
+    applySimTime(simMinutes, false);
+  };
+}
+const timeNow = document.getElementById("time-now");
+if (timeNow) {
+  timeNow.onclick = () => applySimTime(currentLocalMinutes(), true);
+}
+const formatToggle = document.getElementById("clock-format-toggle");
+if (formatToggle) {
+  formatToggle.onclick = () => {
+    clockUse12h = !clockUse12h;
+    applySimTime(simMinutes, false);
+  };
+}
+document.querySelectorAll<HTMLButtonElement>("#city-clock button[data-preset]").forEach((btn) => {
+  btn.onclick = () => {
+    const preset = CINEMATIC_PRESETS.find((p) => p.id === btn.dataset.preset);
+    if (preset) applySimTime(preset.minutes, true);
+  };
+});
+
+
 map.on("load", () => {
   simMinutes = parseInitialTimeParam();
   const initTime = sampleTimeState(simMinutes);
@@ -979,50 +1024,6 @@ map.on("load", () => {
   render();
   startTrafficLoop();
   startTimeLoop();
-
-  // Wire Floating Top-Left City Clock & Interactive Time Controls
-  const timeSlider = document.getElementById("time-slider") as HTMLInputElement | null;
-  if (timeSlider) {
-    timeSlider.onpointerdown = () => { isScrubbingTime = true; };
-    const endScrub = () => { isScrubbingTime = false; };
-    timeSlider.onpointerup = endScrub;
-    timeSlider.onpointercancel = endScrub;
-    timeSlider.onblur = endScrub;
-    timeSlider.onchange = endScrub;
-    timeSlider.oninput = () => applySimTime(Number(timeSlider.value), true);
-  }
-  const timePlay = document.getElementById("time-play");
-  if (timePlay) {
-    timePlay.onclick = () => {
-      simPlaying = !simPlaying;
-      applySimTime(simMinutes, true);
-    };
-  }
-  const timeSpeed = document.getElementById("time-speed");
-  if (timeSpeed) {
-    timeSpeed.onclick = () => {
-      simSpeedIdx = (simSpeedIdx + 1) % SPEED_STEPS.length;
-      if (!simPlaying) simPlaying = true;
-      applySimTime(simMinutes, false);
-    };
-  }
-  const timeNow = document.getElementById("time-now");
-  if (timeNow) {
-    timeNow.onclick = () => applySimTime(currentLocalMinutes(), true);
-  }
-  const formatToggle = document.getElementById("clock-format-toggle");
-  if (formatToggle) {
-    formatToggle.onclick = () => {
-      clockUse12h = !clockUse12h;
-      applySimTime(simMinutes, false);
-    };
-  }
-  document.querySelectorAll<HTMLButtonElement>("#city-clock button[data-preset]").forEach((btn) => {
-    btn.onclick = () => {
-      const preset = CINEMATIC_PRESETS.find((p) => p.id === btn.dataset.preset);
-      if (preset) applySimTime(preset.minutes, true);
-    };
-  });
 
   // Wire compact top-right Look & Ink controls
   document.querySelectorAll<HTMLButtonElement>("#style-bar button[data-look]").forEach((btn) => {
