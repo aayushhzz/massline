@@ -51,8 +51,6 @@ let recomputeMs = 0;
 let site: SiteData | null = null;
 let siteBox: BBox | null = null;
 let siteStatus = "Offline fallback ready";
-let show3DWater = true;
-let lastCityExtras: { waters?: FeatureCollection<Polygon>; elevatedRails?: FeatureCollection<LineString> } | null = null;
 let dragIndex: number | null = null;
 let draggingPlot = false;
 let plotDragLastUtm: { x: number; y: number } | null = null;
@@ -390,7 +388,7 @@ let cityBuildingsKey = "";
 function cityInputKey(): string {
   const ring = model.valid?.ring;
   const plot = ring ? ring.map((p) => `${p.lon.toFixed(6)},${p.lat.toFixed(6)}`).join(";") : "none";
-  return [siteObjectId(site), plot, buildingType, [...disabledRules].sort().join(","), show3DWater].join("|");
+  return [siteObjectId(site), plot, buildingType, [...disabledRules].sort().join(",")].join("|");
 }
 const siteIds = new WeakMap<object, number>();
 let nextSiteId = 1;
@@ -424,8 +422,7 @@ function renderCityContext() {
     cityBuildingsKey = buildingsKey;
     stylized3D.setCityBuildings(scene.buildings, focus);
   }
-  lastCityExtras = { waters: scene.waters, elevatedRails: scene.elevatedRails };
-  stylized3D.setCityExtras({ waters: show3DWater ? scene.waters : undefined, elevatedRails: scene.elevatedRails });
+  stylized3D.setCityExtras({ elevatedRails: scene.elevatedRails });
 }
 
 function syncVisualGuide() {
@@ -674,19 +671,11 @@ function renderPanel() {
         ${RULE_IDS.map((r) => ruleRow(r)).join("")}
       </details>
     </section>
-    <label class="row"><input type="checkbox" id="toggle-water-3d" ${show3DWater ? "checked" : ""}> 3D water strips (canals)</label>
     <div class="panel-foot">
       <span>${siteStatus}</span>
       <button id="export-site" ${site ? "" : "disabled"}>Export</button>
     </div>`;
 
-  const waterCb = document.getElementById("toggle-water-3d") as HTMLInputElement | null;
-  if (waterCb) {
-    waterCb.onchange = () => {
-      show3DWater = waterCb.checked;
-      if (lastCityExtras) stylized3D.setCityExtras({ waters: show3DWater ? lastCityExtras.waters : undefined, elevatedRails: lastCityExtras.elevatedRails });
-    };
-  }
   const exportBtn = document.getElementById("export-site");
   if (exportBtn) exportBtn.onclick = () => exportSite();
   panel.querySelectorAll<HTMLInputElement>("input[data-rule]").forEach((cb) => {

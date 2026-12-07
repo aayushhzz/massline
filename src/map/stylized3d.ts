@@ -10,7 +10,7 @@ import {
   type Map as MaplibreMap,
 } from "maplibre-gl";
 import type { Feature, FeatureCollection, LineString, Polygon } from "geojson";
-import { buildWater3D, buildBTSViaduct3D, type BTSViaduct3D } from "./urbanProps";
+import { buildBTSViaduct3D, type BTSViaduct3D } from "./urbanProps";
 import type { LL } from "../state/model";
 import {
   DEFAULT_SIM_MINUTES,
@@ -638,7 +638,7 @@ void main() {
 export interface Stylized3DController {
   layer: CustomLayerInterface;
   setCityBuildings(fc: FeatureCollection, focusLL: LL): void;
-  setCityExtras(extras: { waters?: FeatureCollection<Polygon>; elevatedRails?: FeatureCollection<LineString> }): void;
+  setCityExtras(extras: { elevatedRails?: FeatureCollection<LineString> }): void;
   setDesign(fc: FeatureCollection): void;
   setEnvelope(fc: FeatureCollection): void;
   setLook(look: LookMode): void;
@@ -711,7 +711,6 @@ export function createStylized3DLayer(
   // Materials
   const cityMat = createArchMaterial(false, PAPER_CLAY_CITY);
   // Real-context extras (OSM water + elevated BTS viaduct) from urbanProps; rebuilt on every city update.
-  const extraWaterMat = new THREE.MeshStandardMaterial({ color: 0x3b7d94, roughness: 0.12, metalness: 0.35 });
   const extraViaductMat = new THREE.MeshStandardMaterial({ color: 0xc9c4b9, roughness: 0.88, metalness: 0.06 });
   let extraObjects: THREE.Object3D[] = [];
   const designMat = createArchMaterial(true, PAPER_CLAY_DESIGN);
@@ -965,17 +964,9 @@ export function createStylized3DLayer(
       if (cityMesh) cityMesh.castShadow = true;
       if (citySmallMesh) citySmallMesh.castShadow = true;
     },
-    setCityExtras(extras: { waters?: FeatureCollection<Polygon>; elevatedRails?: FeatureCollection<LineString> }) {
+    setCityExtras(extras: { elevatedRails?: FeatureCollection<LineString> }) {
       for (const o of extraObjects) scene.remove(o);
       extraObjects = [];
-      if (extras.waters && extras.waters.features.length > 0) {
-        const geom = buildWater3D(extras.waters, origin);
-        if (geom) {
-          const mesh = new THREE.Mesh(geom, extraWaterMat);
-          scene.add(mesh);
-          extraObjects.push(mesh);
-        }
-      }
       if (extras.elevatedRails && extras.elevatedRails.features.length > 0) {
         const viaduct: BTSViaduct3D = buildBTSViaduct3D(extras.elevatedRails, origin, extraViaductMat);
         scene.add(viaduct.group);
@@ -1041,7 +1032,6 @@ export function createStylized3DLayer(
       sunMat.dispose();
       cityMat.dispose();
       for (const o of extraObjects) scene.remove(o);
-      extraWaterMat.dispose();
       extraViaductMat.dispose();
       if (shadowGround) { scene.remove(shadowGround); shadowGround.geometry.dispose(); (shadowGround.material as THREE.Material).dispose(); }
       designMat.dispose();
