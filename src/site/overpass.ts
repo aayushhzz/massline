@@ -304,16 +304,34 @@ function callFetch(f: typeof fetch, input: string, init?: RequestInit): Promise<
 export type Storage = Pick<globalThis.Storage, "getItem" | "setItem">;
 const memory = new Map<string, SiteData>();
 
+// Parsed offline fallback, shared by every tile. Only the real global fetch is memoised; injected test fetches are not.
+const fallbackParsed = new Map<string, Promise<SiteData>>();
+
+// Rejects when the file is missing, not JSON (the dev server answers 200 with index.html), or fails to parse.
+function loadFallbackData(f: typeof fetch, url: string): Promise<SiteData> {
+  const memoise = f === globalThis.fetch;
+  const hit = memoise ? fallbackParsed.get(url) : undefined;
+  if (hit) return hit;
+  const p = (async () => {
+    const res = await callFetch(f, url);
+    const ct = res.headers.get("content-type") ?? "";
+    const isJson = ct.includes("json") || ct.includes("geo+json");
+    if (!res.ok || !isJson) throw new Error(`fallback ${url} unavailable`);
+    return fromGeoJSON(await res.json());
+  })();
+  if (memoise) {
+    fallbackParsed.set(url, p);
+    p.catch(() => fallbackParsed.delete(url));
+  }
+  return p;
+}
+
 // Load the pre-baked real Bangkok OSM fallback directly (fast local fetch, no network wait).
 export async function loadFallbackSite(
   deps: { fetch: typeof fetch; fallbackUrl?: string } = { fetch },
 ): Promise<SiteData | null> {
   try {
-    const res = await callFetch(deps.fetch, deps.fallbackUrl ?? FALLBACK_URL);
-    const ct = res.headers.get("content-type") ?? "";
-    const isJson = ct.includes("json") || ct.includes("geo+json");
-    if (!res.ok || !isJson) return null;
-    return fromGeoJSON(await res.json());
+    return await loadFallbackData(deps.fetch, deps.fallbackUrl ?? FALLBACK_URL);
   } catch {
     return null;
   }
@@ -366,14 +384,9 @@ export async function loadSite(
   }
   const why = lastErr instanceof Error ? lastErr.message : String(lastErr);
   const noFallback = `Site data unavailable (${why}). No offline fallback in public/site-fallback.geojson.`;
-  let res: Response;
   try {
-    res = await callFetch(deps.fetch, deps.fallbackUrl ?? FALLBACK_URL);
+    return { data: await loadFallbackData(deps.fetch, deps.fallbackUrl ?? FALLBACK_URL), source: "fallback" };
   } catch {
     throw new Error(noFallback);
   }
-  // The dev server answers a missing file with index.html (200), so check the type before parsing.
-  const isJson = (res.headers.get("content-type") ?? "").includes("json") || (res.headers.get("content-type") ?? "").includes("geo+json");
-  if (!res.ok || !isJson) throw new Error(noFallback);
-  return { data: fromGeoJSON(await res.json()), source: "fallback" };
 }

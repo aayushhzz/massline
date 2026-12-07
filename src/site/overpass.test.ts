@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { parseOverpass, toGeoJSON, fromGeoJSON, bboxAround, overpassQuery, loadSite, OSM_LEVEL_HEIGHT_M, tileGrid, tileOf, tileBox, clipToBox, type Building, type SiteData } from "./overpass";
 
 // Hand-written fixture in Overpass `out geom` shape. It is NOT real OSM data.
@@ -215,5 +215,28 @@ describe("tile grid: each element belongs to exactly one tile", () => {
     const left = clipToBox(data, tileBox(g, { i: 0, j: 0 }));
     const right = clipToBox(data, tileBox(g, { i: 1, j: 0 }));
     expect(left.buildings.length + right.buildings.length).toBe(1);
+  });
+});
+
+describe("loadFallbackSite: the global fetch is parsed once", () => {
+  it("reuses the parsed fallback on a second call", async () => {
+    const { loadFallbackSite } = await import("./overpass");
+    let calls = 0;
+    const body = JSON.stringify({ type: "FeatureCollection", features: [] });
+    const fake = (async () => {
+      calls++;
+      return new Response(body, { status: 200, headers: { "content-type": "application/geo+json" } });
+    }) as unknown as typeof fetch;
+    vi.stubGlobal("fetch", fake);
+    try {
+      const url = "memo-test.geojson";
+      const a = await loadFallbackSite({ fetch: globalThis.fetch, fallbackUrl: url });
+      const b = await loadFallbackSite({ fetch: globalThis.fetch, fallbackUrl: url });
+      expect(a).not.toBeNull();
+      expect(b).toBe(a);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(calls).toBe(1);
   });
 });
