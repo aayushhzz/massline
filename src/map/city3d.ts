@@ -574,6 +574,9 @@ function buildWaterFeatures(waters: WaterArea[]): FeatureCollection<Polygon> {
   const features: Feature<Polygon>[] = [];
   for (const w of waters) {
     if (w.coords.length < 3) continue;
+    // shortcut: waterway lines are open polylines; closing them makes thin slivers, so only true areas render here. Canals stay on the basemap until they are buffered into strips.
+    const first = w.coords[0], last = w.coords[w.coords.length - 1];
+    if (first.lat !== last.lat || first.lon !== last.lon) continue;
     features.push({
       type: "Feature",
       properties: { name: w.name ?? "" },
