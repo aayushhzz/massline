@@ -654,6 +654,10 @@ const PAPER_CLAY_DESIGN = 0xffffff;
 const ENVELOPE_COLOR = 0x3b82c4;
 const ENVELOPE_LINE_COLOR = 0x4ca2eb;
 const FOREGROUND_RADIUS_M = 220;
+// Density: at aerial zoom only buildings at least this tall are drawn (big buildings keep the skyline).
+const FAR_MIN_HEIGHT_M = 15;
+// Zoom at which the smaller buildings appear. Toggled visibility, so no rebuild when crossing it.
+const DETAIL_ZOOM = 16;
 
 function createArchMaterial(isSubject: boolean, paperHex: number): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -773,6 +777,9 @@ export function createStylized3DLayer(
   // Groups
   let cityMesh: THREE.Mesh | null = null;
   let cityLines: THREE.LineSegments | null = null;
+  // Shorter buildings: drawn only at street zoom (see DETAIL_ZOOM); toggled, never rebuilt on zoom.
+  let citySmallMesh: THREE.Mesh | null = null;
+  let citySmallLines: THREE.LineSegments | null = null;
   let designMesh: THREE.Mesh | null = null;
   let designLines: THREE.LineSegments | null = null;
   let envelopeMesh: THREE.Mesh | null = null;
@@ -894,6 +901,9 @@ export function createStylized3DLayer(
     },
     render(_gl: WebGL2RenderingContext, options: CustomRenderMethodInput) {
       if (!renderer || !mapRef) return;
+      const detailVisible = mapRef.getZoom() >= DETAIL_ZOOM;
+      if (citySmallMesh) citySmallMesh.visible = detailVisible;
+      if (citySmallLines) citySmallLines.visible = detailVisible;
       const m = new THREE.Matrix4().fromArray(options.defaultProjectionData.mainMatrix as unknown as number[]);
       camera.projectionMatrix.copy(m).multiply(modelMatrix);
 
@@ -944,14 +954,16 @@ export function createStylized3DLayer(
   return {
     layer,
     setCityBuildings(fc: FeatureCollection, focusLL: LL) {
-      const bundle = buildExtrudedBundle(fc, origin, {
-        defaultColor: "#e4d8c4",
-        focusLL,
-        foregroundRadiusM: FOREGROUND_RADIUS_M,
-        edgeThresholdDeg: 20,
-      });
-      [cityMesh, cityLines] = replacePair(cityMesh, cityLines, bundle, cityMat, cityLineMat, 1);
+      const big: Feature[] = [];
+      const small: Feature[] = [];
+      for (const f of fc.features) (((f.properties?.top as number) ?? 0) >= FAR_MIN_HEIGHT_M ? big : small).push(f);
+      const opts = { defaultColor: "#e4d8c4", focusLL, foregroundRadiusM: FOREGROUND_RADIUS_M, edgeThresholdDeg: 20 };
+      const bigBundle = buildExtrudedBundle({ type: "FeatureCollection", features: big }, origin, opts);
+      const smallBundle = buildExtrudedBundle({ type: "FeatureCollection", features: small }, origin, opts);
+      [cityMesh, cityLines] = replacePair(cityMesh, cityLines, bigBundle, cityMat, cityLineMat, 1);
+      [citySmallMesh, citySmallLines] = replacePair(citySmallMesh, citySmallLines, smallBundle, cityMat, cityLineMat, 1);
       if (cityMesh) cityMesh.castShadow = true;
+      if (citySmallMesh) citySmallMesh.castShadow = true;
     },
     setCityExtras(extras: { waters?: FeatureCollection<Polygon>; elevatedRails?: FeatureCollection<LineString> }) {
       for (const o of extraObjects) scene.remove(o);
@@ -1018,6 +1030,8 @@ export function createStylized3DLayer(
     dispose() {
       if (cityMesh) { scene.remove(cityMesh); cityMesh.geometry.dispose(); cityMesh = null; }
       if (cityLines) { scene.remove(cityLines); cityLines.geometry.dispose(); cityLines = null; }
+      if (citySmallMesh) { scene.remove(citySmallMesh); citySmallMesh.geometry.dispose(); citySmallMesh = null; }
+      if (citySmallLines) { scene.remove(citySmallLines); citySmallLines.geometry.dispose(); citySmallLines = null; }
       if (designMesh) { scene.remove(designMesh); designMesh.geometry.dispose(); designMesh = null; }
       if (designLines) { scene.remove(designLines); designLines.geometry.dispose(); designLines = null; }
       if (envelopeMesh) { scene.remove(envelopeMesh); envelopeMesh.geometry.dispose(); envelopeMesh = null; }
