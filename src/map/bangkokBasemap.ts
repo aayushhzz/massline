@@ -1,10 +1,18 @@
 // Real Bangkok city-wide basemap & 3D horizon buildings via OpenFreeMap (open-source, zero API key).
 // Uses OpenMapTiles vector tiles from https://tiles.openfreemap.org/planet for all of Bangkok:
 // Chao Phraya River, khlongs, parks, roads, transit lines, and 3D extruded buildings (render_height).
-import type { StyleSpecification, Map as MaplibreMap } from "maplibre-gl";
+import type { StyleSpecification, Map as MaplibreMap, FilterSpecification, ExpressionSpecification } from "maplibre-gl";
+import type { BBox } from "../site/overpass";
 import { TIME_PRESETS, type TimeOfDay } from "./stylized3d";
 
 export const OPENFREEMAP_TILEJSON = "https://tiles.openfreemap.org/planet";
+export const BANGKOK_OFFLINE_BOUNDS: [number, number, number, number] = [100.48, 13.68, 100.65, 13.82];
+
+function offlineTilesTemplate(): string {
+  const base = typeof import.meta !== "undefined" && import.meta.env?.BASE_URL ? import.meta.env.BASE_URL : "/";
+  const origin = typeof location !== "undefined" ? location.origin : "";
+  return `${origin}${base}tiles/{z}/{x}/{y}.pbf`;
+}
 
 export interface BasemapPalette {
   bg: string;
@@ -34,7 +42,7 @@ export const BANGKOK_BASEMAP_PALETTES: Record<TimeOfDay, BasemapPalette> = {
     buildingLow: "#dcd5c8",
     buildingMid: "#c9c4b9",
     buildingHigh: "#9db0be",
-    buildingOpacity: 0.92,
+    buildingOpacity: 1,
   },
   dusk: {
     bg: "#584847",
@@ -45,10 +53,10 @@ export const BANGKOK_BASEMAP_PALETTES: Record<TimeOfDay, BasemapPalette> = {
     roadMajor: "#8a6d59",
     roadMotorway: "#a37856",
     rail: "#646c78",
-    buildingLow: "#6b5b5a",
-    buildingMid: "#5b5561",
-    buildingHigh: "#525e73",
-    buildingOpacity: 0.92,
+    buildingLow: "#b59d8d",
+    buildingMid: "#a6958e",
+    buildingHigh: "#928d96",
+    buildingOpacity: 1,
   },
   night: {
     bg: "#141d2e",
@@ -62,9 +70,15 @@ export const BANGKOK_BASEMAP_PALETTES: Record<TimeOfDay, BasemapPalette> = {
     buildingLow: "#222d42",
     buildingMid: "#283750",
     buildingHigh: "#314666",
-    buildingOpacity: 0.94,
+    buildingOpacity: 1,
   },
 };
+
+const BASE_BUILDING_FILTER: FilterSpecification = [
+  "all",
+  ["!=", ["get", "hide_3d"], true],
+  ["<=", ["coalesce", ["get", "render_height"], 10], 32],
+];
 
 export function createBangkokMapStyle(offlineOnly = false): StyleSpecification {
   const p = BANGKOK_BASEMAP_PALETTES.day;
@@ -81,7 +95,10 @@ export function createBangkokMapStyle(offlineOnly = false): StyleSpecification {
     sources: {
       openfreemap: {
         type: "vector",
-        url: OPENFREEMAP_TILEJSON,
+        tiles: [offlineTilesTemplate()],
+        minzoom: 8,
+        maxzoom: 14,
+        bounds: BANGKOK_OFFLINE_BOUNDS,
         attribution: "© OpenFreeMap · © OpenStreetMap contributors",
       },
     },
@@ -181,8 +198,61 @@ export function createBangkokMapStyle(offlineOnly = false): StyleSpecification {
           "line-dasharray": [2, 1.2],
         },
       },
+      {
+        id: "bkk-buildings",
+        type: "fill-extrusion",
+        source: "openfreemap",
+        "source-layer": "building",
+        minzoom: 13,
+        layout: { visibility: "none" },
+        filter: BASE_BUILDING_FILTER,
+        paint: {
+          "fill-extrusion-color": buildingColorExpr(p),
+          "fill-extrusion-height": ["coalesce", ["get", "render_height"], 10],
+          "fill-extrusion-base": ["coalesce", ["get", "render_min_height"], 0],
+          "fill-extrusion-opacity": p.buildingOpacity,
+          "fill-extrusion-vertical-gradient": true,
+        },
+      },
     ],
   };
+}
+
+function buildingColorExpr(p: BasemapPalette): ExpressionSpecification {
+  return [
+    "step",
+    ["coalesce", ["get", "render_height"], 10],
+    p.buildingLow,
+    18,
+    p.buildingMid,
+    55,
+    p.buildingHigh,
+  ];
+}
+
+export function setBasemapBuildingExclusion(map: MaplibreMap, boxes: BBox[]) {
+  if (!map.getLayer("bkk-buildings")) return;
+  if (boxes.length === 0) {
+    map.setFilter("bkk-buildings", BASE_BUILDING_FILTER);
+    return;
+  }
+  const multiPoly = {
+    type: "Feature" as const,
+    properties: {},
+    geometry: {
+      type: "MultiPolygon" as const,
+      coordinates: boxes.map((b) => [
+        [
+          [b.west, b.south],
+          [b.east, b.south],
+          [b.east, b.north],
+          [b.west, b.north],
+          [b.west, b.south],
+        ],
+      ]),
+    },
+  };
+  map.setFilter("bkk-buildings", ["all", BASE_BUILDING_FILTER, ["!", ["within", multiPoly]]] as unknown as FilterSpecification);
 }
 
 export function applyBasemapTime(map: MaplibreMap, time: TimeOfDay) {
@@ -197,4 +267,8 @@ export function applyBasemapTime(map: MaplibreMap, time: TimeOfDay) {
   if (map.getLayer("bkk-road-major")) map.setPaintProperty("bkk-road-major", "line-color", p.roadMajor);
   if (map.getLayer("bkk-road-motorway")) map.setPaintProperty("bkk-road-motorway", "line-color", p.roadMotorway);
   if (map.getLayer("bkk-rail")) map.setPaintProperty("bkk-rail", "line-color", p.rail);
+  if (map.getLayer("bkk-buildings")) {
+    map.setPaintProperty("bkk-buildings", "fill-extrusion-color", buildingColorExpr(p));
+    map.setPaintProperty("bkk-buildings", "fill-extrusion-opacity", p.buildingOpacity);
+  }
 }

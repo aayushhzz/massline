@@ -1210,10 +1210,7 @@ export function buildCityScene(opts: {
     ? buildRealBangkokBuildings(data.buildings, plotPts, disabledRules.has("HEIGHT_CAP") ? null : RULES.HEIGHT_CAP_M, disabledRules.has("SKY_PLANE") ? new Map() : skyPlaneCapsFor(opts.site!))
     : {
         type: "FeatureCollection" as const,
-        features: [
-          ...buildBuildingFeatures(data.buildings, data.roads, centerPt, buildingType, disabledRules).features,
-          ...buildHorizonSkyline(centerPt, disabledRules),
-        ],
+        features: buildBuildingFeatures(data.buildings, data.roads, centerPt, buildingType, disabledRules).features,
       };
 
   return {

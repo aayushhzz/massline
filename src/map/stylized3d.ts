@@ -246,6 +246,7 @@ function mergeLineGeoms(geoms: THREE.BufferGeometry[]): THREE.BufferGeometry | n
 interface FogUniforms {
   uAtmosColor: { value: THREE.Color };
   uAtmosDensity: { value: number };
+  uCamPos: { value: THREE.Vector3 };
 }
 
 /**
@@ -257,6 +258,7 @@ function attachAtmosphericHaze(mat: THREE.MeshStandardMaterial, uniforms: FogUni
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uAtmosColor = uniforms.uAtmosColor;
     shader.uniforms.uAtmosDensity = uniforms.uAtmosDensity;
+    shader.uniforms.uCamPos = uniforms.uCamPos;
     shader.vertexShader = shader.vertexShader
       .replace(
         "#include <common>",
@@ -269,17 +271,17 @@ function attachAtmosphericHaze(mat: THREE.MeshStandardMaterial, uniforms: FogUni
     shader.fragmentShader = shader.fragmentShader
       .replace(
         "#include <common>",
-        "#include <common>\nuniform vec3 uAtmosColor;\nuniform float uAtmosDensity;\nvarying vec3 vAtmosWorldPos;",
+        "#include <common>\nuniform vec3 uAtmosColor;\nuniform float uAtmosDensity;\nuniform vec3 uCamPos;\nvarying vec3 vAtmosWorldPos;",
       )
       .replace(
         "#include <dithering_fragment>",
         `#include <dithering_fragment>
-        float atmosDist = length(vAtmosWorldPos - cameraPosition);
-        float clearZone = max(240.0, cameraPosition.y * 1.85);
+        float atmosDist = length(vAtmosWorldPos - uCamPos);
+        float clearZone = max(600.0, uCamPos.y * 2.4);
         float atmosStart = max(0.0, atmosDist - clearZone);
         float heightAtten = exp(-max(0.0, vAtmosWorldPos.y) * 0.008);
-        float hazeFactor = 1.0 - exp(-pow(atmosStart * uAtmosDensity * (0.65 + 0.35 * heightAtten), 1.35));
-        gl_FragColor.rgb = mix(gl_FragColor.rgb, uAtmosColor, clamp(hazeFactor, 0.0, 0.84));`,
+        float hazeFactor = 1.0 - exp(-pow(atmosStart * 0.00045 * uAtmosDensity * (0.65 + 0.35 * heightAtten), 1.35));
+        gl_FragColor.rgb = mix(gl_FragColor.rgb, uAtmosColor, clamp(hazeFactor, 0.0, 0.55));`,
       );
   };
 }
@@ -730,7 +732,7 @@ const PAPER_CLAY_CITY = 0xf1eee6;
 const PAPER_CLAY_DESIGN = 0xffffff;
 const ENVELOPE_COLOR = 0x3b82c4;
 const ENVELOPE_LINE_COLOR = 0x4ca2eb;
-const FOREGROUND_RADIUS_M = 220;
+const FOREGROUND_RADIUS_M = 1200;
 // Density: at aerial zoom only buildings at least this tall are drawn (big buildings keep the skyline).
 const FAR_MIN_HEIGHT_M = 15;
 // Zoom at which the smaller buildings appear. Toggled visibility, so no rebuild when crossing it.
@@ -788,7 +790,11 @@ export function createStylized3DLayer(
   // Materials
   const cityMat = createArchMaterial(false, PAPER_CLAY_CITY);
   // Photoreal facades (PBR textures from textures.ts) for city buildings; the cinematic shader stays for design and envelope.
-  const photoFog: FogUniforms = { uAtmosColor: { value: new THREE.Color() }, uAtmosDensity: { value: 0 } };
+  const photoFog: FogUniforms = {
+    uAtmosColor: { value: new THREE.Color() },
+    uAtmosDensity: { value: 0 },
+    uCamPos: { value: new THREE.Vector3(0, 180, 240) },
+  };
   const photoTextures: CityTextures | null = createCityTextures();
   const photoMats: Record<ArchMaterialBucket, THREE.MeshStandardMaterial> = {
     glass: makeArchMat(photoTextures?.glass ?? null, photoFog, { key: "glass", roughness: 1.0, metalness: 0.9, bumpScale: 0.14, hasEmissive: true, envMapIntensity: 1.55 }),
@@ -916,6 +922,11 @@ export function createStylized3DLayer(
     syncShaderUniforms(designMat, lp, s);
     photoFog.uAtmosColor.value.setRGB(s.fogColor.r, s.fogColor.g, s.fogColor.b);
     photoFog.uAtmosDensity.value = s.fogDensity;
+    const photoGlow = lp.paperClay ? 0 : s.windowGlow * 2.4;
+    photoMats.glass.emissiveIntensity = photoGlow * 1.2;
+    photoMats.concrete.emissiveIntensity = photoGlow * 1.15;
+    photoMats.masonry.emissiveIntensity = photoGlow * 1.1;
+    photoMats.storefront.emissiveIntensity = photoGlow * 1.4;
     // One sky environment for the photoreal reflections (day); cheap to build once per renderer.
     if (renderer && !photoEnvSet) {
       scene.environment = createSkyEnvMap(renderer, "day");
@@ -942,7 +953,6 @@ export function createStylized3DLayer(
     envelopeLineMat.opacity = showLines ? Math.min(0.95, lineOpacity + 0.45) : 0.65;
 
     if (cityLines) cityLines.visible = showLines;
-    if (citySmallLines) citySmallLines.visible = showLines;
     if (designLines) designLines.visible = showLines;
 
     mapRef?.triggerRepaint();
@@ -1015,6 +1025,7 @@ export function createStylized3DLayer(
           cityMat.uniforms.uCameraPos.value.copy(camLocal);
           designMat.uniforms.uCameraPos.value.copy(camLocal);
           envelopeMat.uniforms.uCameraPos.value.copy(camLocal);
+          photoFog.uCamPos.value.copy(camLocal);
         }
       }
 
@@ -1078,12 +1089,7 @@ export function createStylized3DLayer(
       }
     },
     setCityExtras(extras: { elevatedRails?: FeatureCollection<LineString> }) {
-      for (const o of extraObjects) {
-        o.traverse((child) => {
-          if (child instanceof THREE.Mesh || child instanceof THREE.LineSegments) child.geometry.dispose();
-        });
-        scene.remove(o);
-      }
+      for (const o of extraObjects) scene.remove(o);
       extraObjects = [];
       if (extras.elevatedRails && extras.elevatedRails.features.length > 0) {
         const viaduct: BTSViaduct3D = buildBTSViaduct3D(extras.elevatedRails, origin, extraViaductMat);
