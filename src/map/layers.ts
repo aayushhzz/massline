@@ -8,8 +8,8 @@ import type { LL, Model } from "../state/model";
 import { bboxAround, type BBox, type Building, type GreenArea, type Road, type SiteData } from "../site/overpass";
 
 export const VECTOR_DETAIL_ZOOM = 13.0;
-export const RENDER_RADIUS_M = 600;
-const VECTOR_BUILDING_CAP = 4500;
+export const RENDER_RADIUS_M = 2500;
+const VECTOR_BUILDING_CAP = 5000;
 const VECTOR_ROAD_CAP = 900;
 const VECTOR_GREEN_CAP = 200;
 
@@ -96,7 +96,8 @@ export function roadLinesFC(ring: LL[], roads: Model["roads"]): FeatureCollectio
 export function queryOpenFreeMapSite(
   map: MaplibreMap,
   center: LL,
-  excludeBoxes: BBox[],
+  existingBuildingKeys: Set<string>,
+  excludeRoadBoxes: BBox[],
   isTest: boolean,
   mapReady: boolean,
 ): { site: SiteData; box: BBox } | null {
@@ -119,17 +120,19 @@ export function queryOpenFreeMapSite(
   };
   const inBox = (lon: number, lat: number, bb: BBox) => lat >= bb.south && lat <= bb.north && lon >= bb.west && lon <= bb.east;
   const inRadius = (lon: number, lat: number) => distSqM(lon, lat) <= radiusSqM;
-  const inExcluded = (lon: number, lat: number) => excludeBoxes.some((eb) => inBox(lon, lat, eb));
+  const inExcludedRoad = (lon: number, lat: number) => excludeRoadBoxes.some((eb) => inBox(lon, lat, eb));
 
   const rawBuildings: { d2: number; b: Building }[] = [];
-  const seenBuildings = new Set<string>();
+  const seenBuildings = new Set<string>(existingBuildingKeys);
   const pushBuilding = (ring: number[][], props: Record<string, unknown>) => {
     if (ring.length < 3) return;
     const [lon0, lat0] = ring[0];
-    if (!inBox(lon0, lat0, box) || !inRadius(lon0, lat0) || inExcluded(lon0, lat0)) return;
+    if (!inBox(lon0, lat0, box) || !inRadius(lon0, lat0)) return;
     const rawH = Number(props.render_height ?? 10);
     if (!Number.isFinite(rawH)) return;
-    const key = `${lon0.toFixed(5)},${lat0.toFixed(5)}`;
+    // Deduplicate at ~11 m grid resolution so vector-tile buildings seamlessly fill any gaps
+    // in offline fallback tiles without double-rendering the same building.
+    const key = `${Math.round(lon0 * 10000)},${Math.round(lat0 * 10000)}`;
     if (seenBuildings.has(key)) return;
     seenBuildings.add(key);
     const minH = Number(props.render_min_height ?? 0);
@@ -163,7 +166,7 @@ export function queryOpenFreeMapSite(
     const highway = ROAD_CLASS_MAP[String(props.class ?? "")];
     if (!highway) return;
     const mid = line[Math.floor(line.length / 2)];
-    if (!inBox(mid[0], mid[1], box) || !inRadius(mid[0], mid[1]) || inExcluded(mid[0], mid[1])) return;
+    if (!inBox(mid[0], mid[1], box) || !inRadius(mid[0], mid[1]) || inExcludedRoad(mid[0], mid[1])) return;
     const key = `${line[0][0].toFixed(5)},${line[0][1].toFixed(5)}->${line[line.length - 1][0].toFixed(5)},${line[line.length - 1][1].toFixed(5)}`;
     if (seenRoads.has(key)) return;
     seenRoads.add(key);
@@ -194,7 +197,7 @@ export function queryOpenFreeMapSite(
   const pushGreen = (ring: number[][]) => {
     if (greens.length >= VECTOR_GREEN_CAP || ring.length < 3) return;
     const [lon0, lat0] = ring[0];
-    if (!inBox(lon0, lat0, box) || !inRadius(lon0, lat0) || inExcluded(lon0, lat0)) return;
+    if (!inBox(lon0, lat0, box) || !inRadius(lon0, lat0) || inExcludedRoad(lon0, lat0)) return;
     const key = `${lon0.toFixed(5)},${lat0.toFixed(5)}`;
     if (seenGreens.has(key)) return;
     seenGreens.add(key);

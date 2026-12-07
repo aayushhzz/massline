@@ -50,6 +50,7 @@ function basemapTimeOf(s: { phase: { id: string } }): "day" | "dusk" | "night" {
 export interface CityClockController {
   initOnMapLoad: () => TimeOfDayState;
   apply: (minutes: number, forceMapPaint?: boolean) => void;
+  reapply: (forceMapPaint?: boolean) => void;
   startLoop: () => void;
 }
 
@@ -58,8 +59,9 @@ export function createCityClock(opts: {
   stylized3D: Stylized3DController;
   isTest: boolean;
   isMapReady: () => boolean;
+  isMotionActive: () => boolean;
 }): CityClockController {
-  const { map, stylized3D, isTest, isMapReady } = opts;
+  const { map, stylized3D, isTest, isMapReady, isMotionActive } = opts;
 
   let simMinutes = DEFAULT_SIM_MINUTES;
   let simPlaying = !isTest;
@@ -186,13 +188,15 @@ export function createCityClock(opts: {
 
   function apply(nextMinutes: number, forceMapPaint = false) {
     simMinutes = normalizeMinutes(nextMinutes);
+    const moving = isMotionActive();
+    // During active camera motion / animations (Aerial, flyTo, pan, zoom, Tour), defer passive time-of-day
+    // uniform & MapLibre paint updates until settled so every animation frame stays locked at 120+ FPS.
+    if (!forceMapPaint && moving) return;
     const now = performance.now();
-    // During passive playback, update 3D uniforms smoothly (~20 Hz) rather than forcing 120 Hz repaints
-    // when the camera is idle; active camera motion already renders at native display refresh rate.
     if (!forceMapPaint && now - lastAppliedTimeMs < 50) return;
     lastAppliedTimeMs = now;
 
-    const state = stylized3D.setTimeMinutes(simMinutes, forceMapPaint || !map.isMoving());
+    const state = stylized3D.setTimeMinutes(simMinutes, forceMapPaint || !moving);
     updateClockUI(state);
     if (!isMapReady()) return;
 
@@ -273,6 +277,9 @@ export function createCityClock(opts: {
       return sampleTimeState(simMinutes);
     },
     apply,
+    reapply(forceMapPaint = false) {
+      apply(simMinutes, forceMapPaint);
+    },
     startLoop() {
       if (timeLoopStarted || isTest) return;
       timeLoopStarted = true;

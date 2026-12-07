@@ -56,12 +56,16 @@ describe("bangkokBasemap", () => {
     expect(setFilter).toHaveBeenLastCalledWith("bkk-buildings", [
       "all",
       ["!=", ["get", "hide_3d"], true],
-      ["<=", ["coalesce", ["get", "render_height"], 10], 32],
     ]);
 
     setBasemapBuildingExclusion(fakeMap, [{ south: 13.7, north: 13.71, west: 100.55, east: 100.56 }]);
     const filter = setFilter.mock.calls[1][1] as unknown[];
     expect(filter[0]).toBe("all");
     expect(JSON.stringify(filter[2])).toContain("within");
+
+    setBasemapBuildingExclusion(fakeMap, [], { lon: 100.561, lat: 13.738, radiusM: 600 });
+    const circleFilter = setFilter.mock.calls[2][1] as unknown[];
+    expect(circleFilter[0]).toBe("all");
+    expect(JSON.stringify(circleFilter[2])).toContain("within");
   });
 });

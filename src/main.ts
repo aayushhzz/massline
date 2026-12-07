@@ -43,7 +43,7 @@ import { nearestRoad } from "./site/match";
 import { setSourceData, type SourceLike } from "./map/source";
 import { buildCityScene, buildDesignScene, buildTrafficFC, mergeCityScenes, type CitySceneFCs, type TrafficAgent } from "./map/city3d";
 import { createStylized3DLayer, type LookMode } from "./map/stylized3d";
-import { createBangkokMapStyle, setBasemapBuildingExclusion } from "./map/bangkokBasemap";
+import { BANGKOK_OFFLINE_BOUNDS, createBangkokMapStyle } from "./map/bangkokBasemap";
 import {
   RENDER_RADIUS_M,
   VECTOR_DETAIL_ZOOM,
@@ -113,6 +113,9 @@ let guideManualOpen = false;
 let activeCamView: CameraViewId | "tour" | null = "aerial";
 let tourTimers: number[] = [];
 let tourRaf: number | null = null;
+let cameraMoving = false;
+let motionSettleTimer: number | null = null;
+let pendingSourceRefresh = false;
 let trafficAgents: TrafficAgent[] = [];
 let trafficStarted = false;
 
@@ -121,13 +124,18 @@ let cityBuildingsKey = "";
 const siteIds = new WeakMap<object, number>();
 let nextSiteId = 1;
 
+function isMotionActive(): boolean {
+  return cameraMoving || tourRaf !== null || (mapReady && map.isMoving());
+}
+
 // ---------- map & 3D layer ----------
 const map = new MaplibreMap({
   container: "map",
   style: createBangkokMapStyle(IS_TEST),
   center: [CENTER.lon, CENTER.lat],
   zoom: IS_TEST ? 16.5 : AERIAL_VIEW.zoom,
-  minZoom: 8,
+  minZoom: 14.0,
+  maxBounds: BANGKOK_OFFLINE_BOUNDS,
   pitch: IS_TEST ? 55 : AERIAL_VIEW.pitch,
   bearing: IS_TEST ? -20 : AERIAL_VIEW.bearing,
   maxPitch: 80,
@@ -137,46 +145,26 @@ const map = new MaplibreMap({
   canvasContextAttributes: { antialias: true, powerPreference: "high-performance" },
 });
 const stylized3D = createStylized3DLayer("stylized-3d", CENTER, { transparentGround: !IS_TEST });
-const cityClock = createCityClock({ map, stylized3D, isTest: IS_TEST, isMapReady: () => mapReady });
+const cityClock = createCityClock({
+  map,
+  stylized3D,
+  isTest: IS_TEST,
+  isMapReady: () => mapReady,
+  isMotionActive,
+});
 
-// Adaptive pixelRatio guard: preserves full native Retina when within the 120 FPS (8.33 ms) budget,
-// and steps down gently only if sustained frame intervals during active motion exceed budget on slower GPUs.
-if (!IS_TEST && typeof window !== "undefined") {
-  const nativeDpr = Math.min(window.devicePixelRatio || 1, 2);
-  let activeDpr = nativeDpr;
-  let slowStreak = 0;
-  let fastStreak = 0;
-  let lastFrameTs = 0;
-  map.on("render", () => {
-    const now = performance.now();
-    if (!map.isMoving()) {
-      lastFrameTs = 0;
-      return;
-    }
-    if (lastFrameTs > 0) {
-      const dt = now - lastFrameTs;
-      if (dt > 11.5 && dt < 200) {
-        slowStreak++;
-        fastStreak = 0;
-        if (slowStreak >= 24 && activeDpr > 1.25) {
-          activeDpr = Math.max(1.25, Number((activeDpr - 0.25).toFixed(2)));
-          map.setPixelRatio(activeDpr);
-          slowStreak = 0;
-        }
-      } else if (dt > 0 && dt < 8.5) {
-        fastStreak++;
-        slowStreak = 0;
-        if (fastStreak >= 120 && activeDpr < nativeDpr) {
-          activeDpr = Math.min(nativeDpr, Number((activeDpr + 0.25).toFixed(2)));
-          map.setPixelRatio(activeDpr);
-          fastStreak = 0;
-        }
-      } else {
-        slowStreak = 0;
-      }
-    }
-    lastFrameTs = now;
-  });
+// Fine street-detail MapLibre fill-extrusion layers (trees, props, cars, crosswalks):
+// hidden while the camera is actively moving/animating so MapLibre never re-tiles or extrudes
+// thousands of tiny street props mid-flight, then restored cleanly once the camera settles.
+const MOTION_DETAIL_LAYERS = ["site-trees", "site-props", "site-vehicles", "site-crosswalks", "plot-trees"] as const;
+let detailLayersVisible = true;
+function setDetailLayersVisible(visible: boolean) {
+  if (!mapReady || detailLayersVisible === visible) return;
+  detailLayersVisible = visible;
+  const v = visible ? "visible" : "none";
+  for (const id of MOTION_DETAIL_LAYERS) {
+    if (map.getLayer(id)) map.setLayoutProperty(id, "visibility", v);
+  }
 }
 
 // ---------- camera & tour controls ----------
@@ -201,6 +189,10 @@ function cancelTour() {
   if (tourRaf !== null) {
     cancelAnimationFrame(tourRaf);
     tourRaf = null;
+    if (!cameraMoving) {
+      stylized3D.setMoving(false);
+      setDetailLayersVisible(true);
+    }
   }
   if (activeCamView === "tour") updateCamBar(null);
 }
@@ -239,6 +231,11 @@ function playBuildingTour(target: LL = plotCenter()) {
   });
 
   const tid = window.setTimeout(() => {
+    // Ensure the full 360° city around the plot is built and resident in GPU memory once before orbiting,
+    // then keep motion mode active so moveend/sourcedata/shadow rebuilds never run mid-orbit.
+    ensureTiles();
+    stylized3D.setMoving(true);
+    setDetailLayersVisible(false);
     const orbitStart = performance.now();
     const baseBearing = map.getBearing();
     const degPerSec = 16;
@@ -291,7 +288,9 @@ function startTrafficLoop() {
   const t0 = performance.now();
   let lastUpdate = 0;
   function tick(now: number) {
-    if (mapReady && trafficAgents.length > 0 && map.getZoom() >= TRAFFIC_MIN_ZOOM && now - lastUpdate >= TRAFFIC_INTERVAL_MS) {
+    // Pause vehicle GeoJSON updates while the camera is moving or animating so 120+ FPS motion never drops frames;
+    // vehicles resume smoothly once the camera settles.
+    if (mapReady && !isMotionActive() && trafficAgents.length > 0 && map.getZoom() >= TRAFFIC_MIN_ZOOM && now - lastUpdate >= TRAFFIC_INTERVAL_MS) {
       lastUpdate = now;
       setData("site-vehicles", buildTrafficFC(trafficAgents, (now - t0) / 1000));
     }
@@ -427,9 +426,15 @@ function renderCityContext() {
   const inputs = plotInputKey();
   const tiles = renderedTiles();
   const parts: CitySceneFCs[] = [];
-  const activeBoxes: BBox[] = [];
+  const activeRoadBoxes: BBox[] = [];
+  const existingBuildingKeys = new Set<string>();
   for (const { tile, key: tileId, data } of tiles) {
-    if (data.buildings.length > 0 || data.roads.length > 0) activeBoxes.push(tileBox(TILE_GRID, tile));
+    if (data.roads.length > 0) activeRoadBoxes.push(tileBox(TILE_GRID, tile));
+    for (const b of data.buildings) {
+      if (b.coords.length >= 3) {
+        existingBuildingKeys.add(`${Math.round(b.coords[0].lon * 10000)},${Math.round(b.coords[0].lat * 10000)}`);
+      }
+    }
     let hit = tileScenes.get(tileId);
     if (!hit || hit.data !== data || hit.inputs !== inputs) {
       hit = { data, inputs, scene: buildCityScene({ site: data, plotRing, center: CENTER, buildingType, disabledRules, preserveRealContext: true }) };
@@ -440,7 +445,7 @@ function renderCityContext() {
 
   const focus = viewFocusCenter();
   const vecCellKey = mapReady && map.getZoom() >= VECTOR_DETAIL_ZOOM
-    ? `${Math.round(focus.lon / 0.001)},${Math.round(focus.lat / 0.001)}|${inputs}|${activeBoxes.length}`
+    ? `${Math.round(focus.lon / 0.001)},${Math.round(focus.lat / 0.001)}|${inputs}|${existingBuildingKeys.size}`
     : "";
   const vecEntry = vecCellKey ? vectorSceneCache.get(vecCellKey) : undefined;
   let vec: { site: SiteData; box: BBox } | null = null;
@@ -448,14 +453,12 @@ function renderCityContext() {
     lruSet(vectorSceneCache, vecCellKey, vecEntry, VECTOR_SCENE_CACHE_CAP);
     vec = { site: vecEntry.site, box: vecEntry.box };
     parts.push(vecEntry.scene);
-    activeBoxes.push(vecEntry.box);
   } else if (vecCellKey) {
-    vec = queryOpenFreeMapSite(map, focus, activeBoxes, IS_TEST, mapReady);
+    vec = queryOpenFreeMapSite(map, focus, existingBuildingKeys, activeRoadBoxes, IS_TEST, mapReady);
     if (vec) {
       const vecScene = buildCityScene({ site: vec.site, plotRing, center: focus, buildingType, disabledRules, preserveRealContext: true });
       lruSet(vectorSceneCache, vecCellKey, { site: vec.site, box: vec.box, scene: vecScene }, VECTOR_SCENE_CACHE_CAP);
       parts.push(vecScene);
-      activeBoxes.push(vec.box);
     }
   }
 
@@ -465,11 +468,8 @@ function renderCityContext() {
     : buildCityScene({ site: IS_TEST ? null : emptyRealSite, plotRing, center: CENTER, buildingType, disabledRules, preserveRealContext: !IS_TEST });
 
   if (mapReady) {
-    const detailed = map.getZoom() >= VECTOR_DETAIL_ZOOM;
-    if (map.getLayer("bkk-buildings")) {
-      map.setLayoutProperty("bkk-buildings", "visibility", detailed ? "none" : "visible");
-    }
-    if (!detailed) setBasemapBuildingExclusion(map, activeBoxes);
+    // All visible buildings (core + horizon) are rendered once in the Three.js stylized-3d PBR layer;
+    // bkk-buildings stays hidden so flat MapLibre boxes never poke through or double-render.
     const hasSrc = Boolean(map.getSource("openfreemap"));
     lastVectorCounts = {
       buildings: vec ? vec.site.buildings.length : hasSrc ? map.querySourceFeatures("openfreemap", { sourceLayer: "building" }).length : 0,
@@ -664,19 +664,61 @@ map.on("load", () => {
   cityClock.apply(initTime.minutes, true);
 
   ensureTiles();
-  map.on("moveend", ensureTiles);
-  map.on("zoomend", () => {
-    if (!mapReady || !map.getLayer("bkk-buildings")) return;
-    map.setLayoutProperty("bkk-buildings", "visibility", map.getZoom() >= VECTOR_DETAIL_ZOOM ? "none" : "visible");
-  });
-
   let sourceDataRaf: number | null = null;
   let lastSourceBldgCount = -1;
+
+  const flushSettledMotion = () => {
+    motionSettleTimer = null;
+    if (tourRaf !== null || map.isMoving()) return;
+    cameraMoving = false;
+    stylized3D.setMoving(false);
+    setDetailLayersVisible(true);
+    if (pendingSourceRefresh) {
+      pendingSourceRefresh = false;
+      const bldgCount = map.getZoom() >= VECTOR_DETAIL_ZOOM
+        ? map.querySourceFeatures("openfreemap", { sourceLayer: "building" }).length
+        : 0;
+      if (bldgCount !== lastSourceBldgCount) {
+        lastSourceBldgCount = bldgCount;
+        vectorSceneCache.clear();
+        cityKey = "";
+      }
+    }
+    ensureTiles();
+    cityClock.reapply(false);
+  };
+
+  map.on("movestart", () => {
+    cameraMoving = true;
+    stylized3D.setMoving(true);
+    setDetailLayersVisible(false);
+    if (motionSettleTimer !== null) {
+      window.clearTimeout(motionSettleTimer);
+      motionSettleTimer = null;
+    }
+  });
+  map.on("moveend", () => {
+    if (tourRaf !== null) return; // Tour orbits a fixed target; keep motion mode active until Tour stops.
+    if (IS_TEST) {
+      flushSettledMotion();
+      return;
+    }
+    if (motionSettleTimer !== null) window.clearTimeout(motionSettleTimer);
+    motionSettleTimer = window.setTimeout(flushSettledMotion, 180);
+  });
   map.on("sourcedata", (e) => {
-    if (e.sourceId !== "openfreemap" || !e.isSourceLoaded || sourceDataRaf !== null) return;
+    if (e.sourceId !== "openfreemap" || !e.isSourceLoaded) return;
+    if (isMotionActive()) {
+      pendingSourceRefresh = true;
+      return;
+    }
+    if (sourceDataRaf !== null) return;
     sourceDataRaf = requestAnimationFrame(() => {
       sourceDataRaf = null;
-      if (!mapReady || dragIndex !== null || draggingPlot) return;
+      if (!mapReady || dragIndex !== null || draggingPlot || isMotionActive()) {
+        if (isMotionActive()) pendingSourceRefresh = true;
+        return;
+      }
       const bldgCount = map.getZoom() >= VECTOR_DETAIL_ZOOM
         ? map.querySourceFeatures("openfreemap", { sourceLayer: "building" }).length
         : 0;

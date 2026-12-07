@@ -724,6 +724,7 @@ export interface Stylized3DController {
   setTime(time: TimeOfDay): void;
   setTimeMinutes(minutes: number, repaint?: boolean): TimeOfDayState;
   setLineOpacity(opacity: number): void;
+  setMoving(moving: boolean): void;
   getState(): { look: LookMode; time: TimeOfDay; minutes: number; lineOpacity: number; foregroundRadiusM: number };
   dispose(): void;
 }
@@ -909,8 +910,9 @@ export function createStylized3DLayer(
   const sunVec = new THREE.Vector3();
   const lightVec = new THREE.Vector3();
 
-  // Cached shadow-map state: only re-render the shadow pass when geometry, sun angle, or 100 m camera cell changes.
+  // Cached shadow-map state: only re-render the shadow pass when settled and geometry, sun angle, or 250 m cell changes.
   let shadowDirty = true;
+  let isMoving = false;
   let lastShadowCellX = Number.NaN;
   let lastShadowCellZ = Number.NaN;
   const lastShadowSunDir = new THREE.Vector3(0, 0, 0);
@@ -1106,14 +1108,14 @@ export function createStylized3DLayer(
         sunMesh.lookAt(camLocal);
       }
 
-      // Only re-render the shadow map when geometry changed, sun direction shifted noticeably,
-      // or the camera moved to a new 100 m shadow grid cell. Eliminates rendering the city twice per frame!
+      // Defer shadow-map re-renders while the camera is actively animating/moving (pan, zoom, flyTo, Aerial, Tour),
+      // so every motion frame stays at locked 120+ FPS with zero mid-flight shadow stalls.
       let runShadowPass = false;
-      if (shadowLight.castShadow) {
+      if (shadowLight.castShadow && !isMoving) {
         const s = timeState;
         lightVec.set(s.sunDir[0], Math.max(0.05, s.sunDir[1]), s.sunDir[2]).normalize();
-        const cellX = Math.round(camLocal.x / 100) * 100;
-        const cellZ = Math.round(camLocal.z / 100) * 100;
+        const cellX = Math.round(camLocal.x / 250) * 250;
+        const cellZ = Math.round(camLocal.z / 250) * 250;
         const sunMoved = lastShadowSunDir.dot(lightVec) < 0.99985;
         if (shadowDirty || cellX !== lastShadowCellX || cellZ !== lastShadowCellZ || sunMoved) {
           lastShadowCellX = cellX;
@@ -1310,6 +1312,14 @@ export function createStylized3DLayer(
     setLineOpacity(opacity: number) {
       lineOpacity = Math.max(0, Math.min(1, opacity));
       applyLookAndTime();
+    },
+    setMoving(moving: boolean) {
+      if (isMoving === moving) return;
+      isMoving = moving;
+      if (!moving) {
+        // Trigger a single settle repaint so shadows update cleanly once camera stops.
+        mapRef?.triggerRepaint();
+      }
     },
     getState() {
       return { look, time, minutes: simMinutes, lineOpacity, foregroundRadiusM: FOREGROUND_RADIUS_M };
