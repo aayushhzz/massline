@@ -763,7 +763,7 @@ export function createStylized3DLayer(
     scene.add(shadowLight, shadowLight.target);
     shadowGround = new THREE.Mesh(
       new THREE.PlaneGeometry(8000, 8000).rotateX(-Math.PI / 2),
-      new THREE.ShadowMaterial({ color: 0x1a1e26, opacity: 0.32, transparent: true, depthWrite: false }),
+      new THREE.ShadowMaterial({ color: 0x1a1e26, opacity: 0.5, transparent: true, depthWrite: false }),
     );
     shadowGround.position.y = 0.01;
     shadowGround.receiveShadow = true;

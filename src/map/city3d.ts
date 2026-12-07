@@ -570,17 +570,37 @@ function buildRealBangkokBuildings(
   return { type: "FeatureCollection", features };
 }
 
+// shortcut: canals and rivers use a fixed 8 m width; OSM width tags are not parsed yet.
+const WATERWAY_HALF_WIDTH_M = 4;
+
+// Buffers an open waterway polyline into a closed strip of constant width (metres, local UTM).
+function waterwayStrip(coords: LL[]): LL[] {
+  const pts = coords.map(lonLatToUtm47N);
+  const left: LL[] = [];
+  const right: LL[] = [];
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[Math.max(0, i - 1)];
+    const b = pts[Math.min(pts.length - 1, i + 1)];
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = (-dy / len) * WATERWAY_HALF_WIDTH_M, ny = (dx / len) * WATERWAY_HALF_WIDTH_M;
+    left.push(utm47NToLonLat({ x: pts[i].x + nx, y: pts[i].y + ny }));
+    right.push(utm47NToLonLat({ x: pts[i].x - nx, y: pts[i].y - ny }));
+  }
+  return [...left, ...right.reverse()];
+}
+
 function buildWaterFeatures(waters: WaterArea[]): FeatureCollection<Polygon> {
   const features: Feature<Polygon>[] = [];
   for (const w of waters) {
-    if (w.coords.length < 3) continue;
-    // shortcut: waterway lines are open polylines; closing them makes thin slivers, so only true areas render here. Canals stay on the basemap until they are buffered into strips.
+    if (w.coords.length < 2) continue;
     const first = w.coords[0], last = w.coords[w.coords.length - 1];
-    if (first.lat !== last.lat || first.lon !== last.lon) continue;
+    const closed = w.coords.length >= 3 && first.lat === last.lat && first.lon === last.lon;
+    const ring = closed ? closeLLRing(w.coords) : closeLLRing(waterwayStrip(w.coords));
     features.push({
       type: "Feature",
       properties: { name: w.name ?? "" },
-      geometry: { type: "Polygon", coordinates: [closeLLRing(w.coords)] },
+      geometry: { type: "Polygon", coordinates: [ring] },
     });
   }
   return { type: "FeatureCollection", features };

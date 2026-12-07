@@ -208,6 +208,14 @@ describe("city3d polygon 3D scene", () => {
           { x: c.x - 80, y: c.y - 80 }, // closed ring, as Overpass returns closed water areas
         ].map(utm47NToLonLat),
         name: "Park Pond",
+      }, {
+        kind: "water" as const,
+        coords: [
+          { x: c.x - 60, y: c.y + 60 },
+          { x: c.x - 20, y: c.y + 60 },
+          { x: c.x + 20, y: c.y + 70 },
+        ].map(utm47NToLonLat),
+        name: "Canal",
       }],
     };
     const scene = buildCityScene({ site, plotRing: plotPts.map(utm47NToLonLat), center: CENTER, preserveRealContext: true });
@@ -216,7 +224,7 @@ describe("city3d polygon 3D scene", () => {
     expect(maxTop).toBeGreaterThanOrEqual(165);
     expect(scene.roads.features).toHaveLength(1);
     expect(scene.elevatedRails.features).toHaveLength(1);
-    expect(scene.waters.features).toHaveLength(1);
+    expect(scene.waters.features).toHaveLength(2); // closed pond + open canal (buffered into a strip)
     // Building overlapping the drawn plot was skipped (only the 165m tower's podium/shaft/crown remain)
     expect(scene.buildings.features.length).toBeLessThanOrEqual(3);
   });
