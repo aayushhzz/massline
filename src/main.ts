@@ -1,6 +1,10 @@
 // App shell: MapLibre map, plot drawing and drag, road picking, envelope and OSM context in one scene.
-import { Map as MaplibreMap, type MapMouseEvent } from "maplibre-gl";
+import { Map as MaplibreMap, config as maplibreConfig, type MapMouseEvent } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
+// Vite emits the worker file into dist and gives its hashed URL. Without this, MapLibre looks for the
+// worker next to its own module URL, which does not exist in the production build.
+import maplibreWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
+maplibreConfig.WORKER_URL = maplibreWorkerUrl;
 import type { FeatureCollection, Feature, Polygon, LineString, Point } from "geojson";
 import { RULES } from "./rules/table";
 import { type EnvelopeResult, type BuildingType, type RuleId, roadBaseSetback, sideSetbackAt } from "./envelope/envelope";
