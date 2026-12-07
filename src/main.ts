@@ -9,7 +9,7 @@ import type { FeatureCollection, Feature, Polygon, LineString, Point } from "geo
 import { RULES } from "./rules/table";
 import { type EnvelopeResult, type BuildingType, type RuleId, sideSetbackAt } from "./envelope/envelope";
 import { setSourceData, type SourceLike } from "./map/source";
-import { buildCityScene, buildDesignScene, buildTrafficFC, type TrafficAgent } from "./map/city3d";
+import { buildCityScene, buildDesignScene, buildTrafficFC, mergeCityScenes, type CitySceneFCs, type TrafficAgent } from "./map/city3d";
 import { createStylized3DLayer, type LookMode } from "./map/stylized3d";
 import { applyBasemapTime, createBangkokMapStyle } from "./map/bangkokBasemap";
 import {
@@ -35,7 +35,7 @@ const RULE_LABEL: Record<RuleId, string> = {
 };
 import { lonLatToUtm47N, utm47NToLonLat } from "./geometry/projection";
 import { initModel, addVertex, moveVertex, translatePlot, scalePlot, toggleRoad, setRoadWidth, roadsFor, setMode, ROAD_WIDTH_RANGE_M, type LL, type Model } from "./state/model";
-import { bboxAround, bboxKey, loadFallbackSite, loadSite, toGeoJSON, type BBox, type SiteData } from "./site/overpass";
+import { bboxAround, clipToBox, loadFallbackSite, loadSite, tileBox, tileGrid, tileKey, tileOf, toGeoJSON, type BBox, type SiteData, type TileId } from "./site/overpass";
 import { nearestRoad } from "./site/match";
 
 const CENTER: LL = { lon: 100.561, lat: 13.738 }; // central Bangkok, near Sukhumvit (Watthana, Zone ย.9)
@@ -48,8 +48,22 @@ let buildingType: BuildingType = "condo";
 const disabledRules = new Set<RuleId>();
 let showDesign: "envelope" | "A" | "B" = "A";
 let recomputeMs = 0;
-let site: SiteData | null = null;
-let siteBox: BBox | null = null;
+// Site context is loaded per tile on a fixed grid around CENTER. Only tiles near the view stay loaded.
+const TILE_GRID = tileGrid(CENTER);
+const TILE_CAP = 36; // most tiles kept at once, nearest the view first
+const LOAD_CONCURRENCY = 8; // shortcut: Overpass is rate limited; 429s would mean lowering this
+const liveTiles = new Map<string, SiteData>();
+const failedTiles = new Set<string>();
+// Loads in flight, each with its own cancel controller. A load whose tile leaves the view is cancelled.
+const inFlight = new Map<string, AbortController>();
+const loadQueue: TileId[] = [];
+let wantedTiles: TileId[] = [];
+let wantedKeys = new Set<string>();
+// Offline fallback: shown in tiles until live data arrives.
+let bakedSite: SiteData | null = null;
+const bakedTiles = new Map<string, SiteData>();
+// Per-tile scene cache. An entry is reused while its tile data and plot inputs are unchanged.
+const tileScenes = new Map<string, { data: SiteData; inputs: string; scene: CitySceneFCs }>();
 let siteStatus = "Offline fallback ready";
 let dragIndex: number | null = null;
 let draggingPlot = false;
@@ -386,10 +400,16 @@ function envelopeFC(e: EnvelopeResult): FeatureCollection {
 // Inputs that determine the surrounding city. Rebuilding is skipped while these are unchanged.
 let cityKey = "";
 let cityBuildingsKey = "";
-function cityInputKey(): string {
+function plotInputKey(): string {
   const ring = model.valid?.ring;
   const plot = ring ? ring.map((p) => `${p.lon.toFixed(6)},${p.lat.toFixed(6)}`).join(";") : "none";
-  return [siteObjectId(site), plot, buildingType, [...disabledRules].sort().join(",")].join("|");
+  return [plot, buildingType, [...disabledRules].sort().join(",")].join("|");
+}
+function tilesKey(tiles: { key: string; data: SiteData }[]): string {
+  return tiles.map(({ key, data }) => `${key}#${siteObjectId(data)}`).join(";");
+}
+function cityInputKey(): string {
+  return `${tilesKey(renderedTiles())}|${plotInputKey()}`;
 }
 const siteIds = new WeakMap<object, number>();
 let nextSiteId = 1;
@@ -406,7 +426,25 @@ function renderCityContext() {
   const key = cityInputKey();
   if (key === cityKey) return;
   cityKey = key;
-  const scene = buildCityScene({ site, plotRing: model.valid?.ring ?? null, center: CENTER, buildingType, disabledRules, preserveRealContext: true });
+  const plotRing = model.valid?.ring ?? null;
+  const inputs = plotInputKey();
+  const tiles = renderedTiles();
+  const parts: CitySceneFCs[] = [];
+  const onScreen = new Set<string>();
+  for (const { key: tileId, data } of tiles) {
+    onScreen.add(tileId);
+    let hit = tileScenes.get(tileId);
+    if (!hit || hit.data !== data || hit.inputs !== inputs) {
+      hit = { data, inputs, scene: buildCityScene({ site: data, plotRing, center: CENTER, buildingType, disabledRules, preserveRealContext: true }) };
+      tileScenes.set(tileId, hit);
+    }
+    parts.push(hit.scene);
+  }
+  for (const k of [...tileScenes.keys()]) if (!onScreen.has(k)) tileScenes.delete(k);
+  // No tile data yet: the procedural city stands in, as before the first site load.
+  const scene = parts.length
+    ? mergeCityScenes(parts)
+    : buildCityScene({ site: null, plotRing, center: CENTER, buildingType, disabledRules, preserveRealContext: true });
   trafficAgents = scene.traffic;
   setData("site-grass", scene.grass);
   setData("site-roads", scene.roads);
@@ -418,7 +456,7 @@ function renderCityContext() {
   // Re-extruding ~1,600 buildings is the costliest step. Its only plot dependence is the focus point
   // (for edge lines), so rebuild it only when the building set or a 50 m focus cell changes.
   const focus = plotCenter();
-  const buildingsKey = [siteObjectId(site), buildingType, scene.buildings.features.length, Math.round(focus.lon / 0.0005), Math.round(focus.lat / 0.0005)].join("|");
+  const buildingsKey = [tilesKey(tiles), buildingType, scene.buildings.features.length, Math.round(focus.lon / 0.0005), Math.round(focus.lat / 0.0005)].join("|");
   if (buildingsKey !== cityBuildingsKey) {
     cityBuildingsKey = buildingsKey;
     stylized3D.setCityBuildings(scene.buildings, focus);
@@ -477,33 +515,133 @@ function roadLinesFC(ring: LL[], roads: Model["roads"]): FeatureCollection<LineS
   };
 }
 
-// ---------- site loading (reuses the loaded box while the plot stays inside it) ----------
-function contains(outer: BBox, inner: BBox) {
-  return outer.south <= inner.south && outer.north >= inner.north && outer.west <= inner.west && outer.east >= inner.east;
+// ---------- site loading: tiles around the view, nearest first, a few loads at a time ----------
+// The render area is the view plus one screen on each side. Tiles under the plot are always kept.
+function viewTileIds(): TileId[] {
+  let box: BBox;
+  if (mapReady) {
+    const b = map.getBounds();
+    const w = b.getWest(), e = b.getEast(), s = b.getSouth(), n = b.getNorth();
+    const dw = e - w, dh = n - s;
+    box = { south: s - dh, north: n + dh, west: w - dw, east: e + dw };
+  } else {
+    box = bboxAround([CENTER], 500);
+  }
+  const lo = tileOf(TILE_GRID, { lon: box.west, lat: box.south });
+  const hi = tileOf(TILE_GRID, { lon: box.east, lat: box.north });
+  const mid = tileOf(TILE_GRID, { lon: (box.west + box.east) / 2, lat: (box.south + box.north) / 2 });
+  // Radial order from the screen midpoint, so the load queue fills the middle of the screen first.
+  // The plot's own tiles are always kept, but sorted by the same distance, not put at the front.
+  const plotKeys = new Set<string>();
+  const all = new Map<string, TileId>();
+  for (let i = lo.i; i <= hi.i; i++) for (let j = lo.j; j <= hi.j; j++) all.set(tileKey({ i, j }), { i, j });
+  for (const p of (model.valid?.ring ?? [CENTER]).map((q) => tileOf(TILE_GRID, q))) {
+    plotKeys.add(tileKey(p));
+    all.set(tileKey(p), p);
+  }
+  const dist = (t: TileId) => Math.hypot(t.i - mid.i, t.j - mid.j);
+  const sorted = [...all.values()].sort((a, b) => dist(a) - dist(b));
+  const out: TileId[] = [];
+  for (const t of sorted) {
+    if (out.length < TILE_CAP || plotKeys.has(tileKey(t))) out.push(t);
+  }
+  return out;
 }
 
-function ensureSite(ring: LL[]) {
-  const box = bboxAround(ring, 250);
-  if (siteBox && contains(siteBox, box)) return;
-  siteBox = box;
-  const key = bboxKey(box);
-  siteStatus = "Loading site context (OSM)…";
-  loadSite(box, { fetch, storage: typeof localStorage !== "undefined" ? localStorage : null })
-    .then((res) => {
-      if (!siteBox || bboxKey(siteBox) !== key) return; // a newer box replaced this one
-      site = res.data;
-      const srcName: Record<string, string> = { network: "live Overpass", cache: "cached", memory: "cached", fallback: "offline fallback" };
-      siteStatus = `${res.data.buildings.length} buildings, ${res.data.roads.length} roads (${srcName[res.source]}).`;
-      renderCityContext();
-      renderPanel();
-    })
-    .catch((err: Error) => {
-      if (!site) {
-        siteStatus = err.message;
+function bakedFor(t: TileId): SiteData | null {
+  if (!bakedSite) return null;
+  const k = tileKey(t);
+  let d = bakedTiles.get(k);
+  if (!d) {
+    d = clipToBox(bakedSite, tileBox(TILE_GRID, t));
+    bakedTiles.set(k, d);
+  }
+  return d;
+}
+
+// Tiles on screen that have data (live, or the offline fallback until live data arrives), nearest first.
+function renderedTiles(): { key: string; data: SiteData }[] {
+  const out: { key: string; data: SiteData }[] = [];
+  for (const t of wantedTiles) {
+    const k = tileKey(t);
+    const data = liveTiles.get(k) ?? bakedFor(t);
+    if (data) out.push({ key: k, data });
+  }
+  return out;
+}
+
+// Merged site data for the tiles on screen (export and road matching).
+function renderedSite(): SiteData | null {
+  const tiles = renderedTiles();
+  if (!tiles.length) return null;
+  const merged: SiteData = { buildings: [], roads: [], greens: [], waters: [], elevatedRails: [], trees: [] };
+  for (const { data } of tiles) {
+    merged.buildings.push(...data.buildings);
+    merged.roads.push(...data.roads);
+    merged.greens!.push(...(data.greens ?? []));
+    merged.waters!.push(...(data.waters ?? []));
+    merged.elevatedRails!.push(...(data.elevatedRails ?? []));
+    merged.trees!.push(...(data.trees ?? []));
+  }
+  return merged;
+}
+
+function updateSiteStatus() {
+  let buildings = 0, roads = 0, loaded = 0;
+  for (const k of wantedKeys) {
+    const d = liveTiles.get(k);
+    if (!d) continue;
+    loaded++;
+    buildings += d.buildings.length;
+    roads += d.roads.length;
+  }
+  const pending = loadQueue.length + inFlight.size;
+  siteStatus = `${buildings} buildings, ${roads} roads in ${loaded}/${wantedKeys.size} tiles${pending ? ` (loading ${pending})` : ""}${failedTiles.size ? `, ${failedTiles.size} failed` : ""}.`;
+}
+
+function pumpLoads() {
+  while (inFlight.size < LOAD_CONCURRENCY && loadQueue.length) {
+    const t = loadQueue.shift()!;
+    const k = tileKey(t);
+    if (!wantedKeys.has(k) || liveTiles.has(k) || inFlight.has(k)) continue;
+    const ctl = new AbortController();
+    inFlight.set(k, ctl);
+    loadSite(tileBox(TILE_GRID, t), { fetch: globalThis.fetch, storage: typeof localStorage !== "undefined" ? localStorage : null, signal: ctl.signal })
+      .then((res) => {
+        // Clip here: a tile keeps the elements whose centre lies in it, so neighbours never duplicate one.
+        if (!ctl.signal.aborted && wantedKeys.has(k)) liveTiles.set(k, clipToBox(res.data, tileBox(TILE_GRID, t)));
+      })
+      .catch(() => {
+        if (!ctl.signal.aborted) failedTiles.add(k);
+      })
+      .finally(() => {
+        inFlight.delete(k);
+        pumpLoads();
+        updateSiteStatus();
         renderCityContext();
-      }
-      renderPanel();
-    });
+        renderPanel();
+      });
+  }
+}
+
+// Recompute the wanted tiles for the current view. Cancel loads for tiles that left it, then queue only the missing
+// tiles, nearest first. Loads for tiles still on screen keep running.
+function ensureTiles() {
+  wantedTiles = viewTileIds();
+  wantedKeys = new Set(wantedTiles.map(tileKey));
+  for (const k of [...liveTiles.keys()]) if (!wantedKeys.has(k)) liveTiles.delete(k);
+  for (const k of [...bakedTiles.keys()]) if (!wantedKeys.has(k)) bakedTiles.delete(k);
+  for (const [k, ctl] of inFlight) if (!wantedKeys.has(k)) ctl.abort();
+  loadQueue.length = 0;
+  for (const t of wantedTiles) {
+    const k = tileKey(t);
+    if (liveTiles.has(k) || inFlight.has(k) || failedTiles.has(k)) continue;
+    loadQueue.push(t);
+  }
+  updateSiteStatus();
+  pumpLoads();
+  renderCityContext();
+  renderPanel();
 }
 
 // ---------- the single update path: every input change runs this ----------
@@ -527,8 +665,7 @@ function render() {
     setData("plot-trees", designScene.plotTrees);
     setData("plot", { type: "FeatureCollection", features: [{ type: "Feature", properties: {}, geometry: { type: "Polygon", coordinates: [polyCoords(ring)] } }] });
     setData("road-lines", roadLinesFC(ring, model.roads));
-    renderCityContext();
-    ensureSite(ring);
+    ensureTiles();
   } else {
     envResult = null;
     designs = [];
@@ -540,7 +677,7 @@ function render() {
     setData("plot-trees", empty());
     setData("plot", empty());
     setData("road-lines", empty());
-    renderCityContext();
+    ensureTiles();
   }
   setData("plot-points", pointsFC(model.draft));
   setData("plot-center-handle", centerHandleFC(model.valid?.ring));
@@ -688,7 +825,7 @@ function renderPanel() {
     </section>
     <div class="panel-foot">
       <span>${siteStatus}</span>
-      <button id="export-site" ${site ? "" : "disabled"}>Export</button>
+      <button id="export-site" ${renderedTiles().length ? "" : "disabled"}>Export</button>
     </div>`;
 
   const exportBtn = document.getElementById("export-site");
@@ -790,6 +927,7 @@ function renderPanel() {
 
 // Download the loaded site data in the fallback format (user-initiated).
 function exportSite() {
+  const site = renderedSite();
   if (!site) return;
   const blob = new Blob([JSON.stringify(toGeoJSON(site))], { type: "application/geo+json" });
   const a = document.createElement("a");
@@ -820,6 +958,7 @@ function loadExample() {
 // Prefill the width of a road edge from the nearest OSM road (SPEC §4).
 function prefillFromOsm(edge: number) {
   const v = model.valid;
+  const site = renderedSite();
   if (!v || !site || model.roads[edge] === undefined) return;
   const a = v.ring[edge];
   const b = v.ring[(edge + 1) % v.ring.length];
@@ -1046,7 +1185,8 @@ map.on("load", () => {
   mapReady = true;
   applySimTime(simMinutes, true);
   // Load real Bangkok site context immediately on startup so the city never swaps/morphs when the user starts drawing.
-  ensureSite([CENTER]);
+  ensureTiles();
+  map.on("moveend", ensureTiles);
   render();
   startTrafficLoop();
   startTimeLoop();
@@ -1217,9 +1357,10 @@ window.addEventListener("mouseup", endPlotOrVertexDrag);
 
 // Hydrate instantly with the baked Bangkok OSM fallback; live Overpass replaces it when it returns.
 loadFallbackSite().then((baked) => {
-  if (!baked || site) return;
-  site = baked;
-  siteStatus = `${baked.buildings.length} real buildings (baked Bangkok OSM).`;
+  if (!baked) return;
+  bakedSite = baked;
+  bakedTiles.clear();
+  if (!liveTiles.size) siteStatus = `${baked.buildings.length} real buildings (baked Bangkok OSM).`;
   renderCityContext();
   renderPanel();
 });

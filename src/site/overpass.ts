@@ -5,7 +5,7 @@ export const OVERPASS_URL = "https://overpass-api.de/api/interpreter";
 export const OVERPASS_MIRROR_URL = "https://maps.mail.ru/osm/tools/overpass/api/interpreter";
 export const FALLBACK_URL = "site-fallback.geojson"; // relative to the app base, served from public/
 export const OSM_LEVEL_HEIGHT_M = 3.2; // SPEC §5: levels × 3.2 m when height is missing
-export const OVERPASS_TIMEOUT_MS = 12_000; // client-side limit, below the server's 25 s query timeout
+export const OVERPASS_TIMEOUT_MS = 6_000; // client-side limit, below the server's 25 s query timeout; shortcut: a slow server can need more for a dense tile
 // ASSUMED: used when a building has neither height nor levels. Not an OSM value.
 export const ASSUMED_DEFAULT_LEVELS = 3;
 // ASSUMED: lane width for roads that have lanes but no width tag.
@@ -47,6 +47,48 @@ export function bboxAround(ring: LL[], marginM = 150): BBox {
   const dLat = marginM / 110_574;
   const dLon = marginM / (111_320 * Math.cos((midLat * Math.PI) / 180));
   return { south: south - dLat, north: north + dLat, west: west - dLon, east: east + dLon };
+}
+
+// Fixed tile grid in metres from an origin. A tile's box and key never depend on the view, so caches can key on them.
+// shortcut: fixed tile size; smaller tiles mean more Overpass queries, larger ones mean bigger responses.
+export const TILE_M = 400;
+export type TileGrid = { origin: LL; dLat: number; dLon: number };
+export type TileId = { i: number; j: number };
+
+export function tileGrid(origin: LL, tileM = TILE_M): TileGrid {
+  return { origin, dLat: tileM / 110_574, dLon: tileM / (111_320 * Math.cos((origin.lat * Math.PI) / 180)) };
+}
+
+export function tileOf(g: TileGrid, p: LL): TileId {
+  return { i: Math.floor((p.lon - g.origin.lon) / g.dLon), j: Math.floor((p.lat - g.origin.lat) / g.dLat) };
+}
+
+export function tileBox(g: TileGrid, t: TileId): BBox {
+  const south = g.origin.lat + t.j * g.dLat;
+  const west = g.origin.lon + t.i * g.dLon;
+  return { south, north: south + g.dLat, west, east: west + g.dLon };
+}
+
+export const tileKey = (t: TileId) => `${t.i},${t.j}`;
+
+// Keep only the elements whose centre point lies in the box (half-open). Each element then belongs to one tile,
+// so neighbouring tiles never duplicate a building, road or tree. Works for every source, including the offline fallback.
+export function clipToBox(data: SiteData, b: BBox): SiteData {
+  const inBox = (c: LL) => c.lat >= b.south && c.lat < b.north && c.lon >= b.west && c.lon < b.east;
+  const centre = (coords: LL[]): LL => {
+    let lon = 0, lat = 0;
+    for (const p of coords) { lon += p.lon; lat += p.lat; }
+    return { lon: lon / coords.length, lat: lat / coords.length };
+  };
+  const keep = <T extends { coords: LL[] }>(xs: T[] | undefined): T[] => (xs ?? []).filter((x) => x.coords.length > 0 && inBox(centre(x.coords)));
+  return {
+    buildings: keep(data.buildings),
+    roads: keep(data.roads),
+    greens: keep(data.greens),
+    waters: keep(data.waters),
+    elevatedRails: keep(data.elevatedRails),
+    trees: (data.trees ?? []).filter((t) => inBox(t.coord)),
+  };
 }
 
 export function bboxKey(b: BBox): string {
@@ -262,17 +304,27 @@ function callFetch(f: typeof fetch, input: string, init?: RequestInit): Promise<
 export type Storage = Pick<globalThis.Storage, "getItem" | "setItem">;
 const memory = new Map<string, SiteData>();
 
-// Parse a fallback GeoJSON response, rejecting HTML (Vite dev server returns index.html for missing files).
-async function parseFallbackResponse(res: Response): Promise<SiteData | null> {
-  const ct = (res.headers.get("content-type") ?? "").toLowerCase();
-  if (!res.ok || ct.includes("html")) return null;
-  try {
+// Parsed offline fallback, shared by every tile. Only the real global fetch is memoised; injected test fetches are not.
+const fallbackParsed = new Map<string, Promise<SiteData>>();
+
+// Rejects when the file is missing, HTML (the dev server answers 200 with index.html), or not valid GeoJSON.
+function loadFallbackData(f: typeof fetch, url: string): Promise<SiteData> {
+  const memoise = f === globalThis.fetch;
+  const hit = memoise ? fallbackParsed.get(url) : undefined;
+  if (hit) return hit;
+  const p = (async () => {
+    const res = await callFetch(f, url);
+    const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+    if (!res.ok || ct.includes("html")) throw new Error(`fallback ${url} unavailable`);
     const gj = (await res.json()) as { features?: unknown };
-    if (!gj || !Array.isArray(gj.features)) return null;
+    if (!gj || !Array.isArray(gj.features)) throw new Error(`fallback ${url} invalid GeoJSON`);
     return fromGeoJSON(gj);
-  } catch {
-    return null;
+  })();
+  if (memoise) {
+    fallbackParsed.set(url, p);
+    p.catch(() => fallbackParsed.delete(url));
   }
+  return p;
 }
 
 // Load the pre-baked real Bangkok OSM fallback directly (fast local fetch, no network wait).
@@ -280,8 +332,7 @@ export async function loadFallbackSite(
   deps: { fetch: typeof fetch; fallbackUrl?: string } = { fetch },
 ): Promise<SiteData | null> {
   try {
-    const res = await callFetch(deps.fetch, deps.fallbackUrl ?? FALLBACK_URL);
-    return await parseFallbackResponse(res);
+    return await loadFallbackData(deps.fetch, deps.fallbackUrl ?? FALLBACK_URL);
   } catch {
     return null;
   }
@@ -291,7 +342,7 @@ export async function loadFallbackSite(
 // Storage and fetch are injected so the logic can be tested. Storage errors are ignored.
 export async function loadSite(
   b: BBox,
-  deps: { fetch: typeof fetch; storage?: Storage | null; fallbackUrl?: string } = { fetch },
+  deps: { fetch: typeof fetch; storage?: Storage | null; fallbackUrl?: string; signal?: AbortSignal } = { fetch },
 ): Promise<{ data: SiteData; source: "memory" | "cache" | "network" | "fallback" }> {
   const key = bboxKey(b);
   const hit = memory.get(key);
@@ -310,9 +361,12 @@ export async function loadSite(
   const queryBody = new URLSearchParams({ data: overpassQuery(b) });
   let lastErr: unknown = null;
   for (const url of [OVERPASS_URL, OVERPASS_MIRROR_URL]) {
+    if (deps.signal?.aborted) throw new Error("Site load cancelled");
     // Client timeout: a stalled request must not leave the panel on "Loading" forever.
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), OVERPASS_TIMEOUT_MS);
+    // The caller can cancel a load that is no longer needed (the tile left the view).
+    deps.signal?.addEventListener("abort", () => ctl.abort(), { once: true });
     try {
       const res = await callFetch(deps.fetch, url, {
         method: "POST",
@@ -332,16 +386,12 @@ export async function loadSite(
       lastErr = ctl.signal.aborted ? new Error(`Overpass timed out after ${OVERPASS_TIMEOUT_MS / 1000} s`) : err;
     }
   }
+  if (deps.signal?.aborted) throw new Error("Site load cancelled");
   const why = lastErr instanceof Error ? lastErr.message : String(lastErr);
   const noFallback = `Site data unavailable (${why}). No offline fallback in public/site-fallback.geojson.`;
-  let res: Response;
   try {
-    res = await callFetch(deps.fetch, deps.fallbackUrl ?? FALLBACK_URL);
+    return { data: await loadFallbackData(deps.fetch, deps.fallbackUrl ?? FALLBACK_URL), source: "fallback" };
   } catch {
     throw new Error(noFallback);
   }
-  // The dev server answers a missing file with index.html (200), so reject HTML and validate GeoJSON.
-  const fallbackData = await parseFallbackResponse(res);
-  if (!fallbackData) throw new Error(noFallback);
-  return { data: fallbackData, source: "fallback" };
 }

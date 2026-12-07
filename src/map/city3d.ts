@@ -1109,6 +1109,33 @@ export type CitySceneFCs = {
   props: FeatureCollection<Polygon>;
 };
 
+// Join per-tile scenes into one. The plot lawn is drawn by every tile that sees the plot, so keep only the first.
+export function mergeCityScenes(parts: CitySceneFCs[]): CitySceneFCs {
+  const fc = <G extends Polygon | LineString>(pick: (s: CitySceneFCs) => FeatureCollection<G>): FeatureCollection<G> => ({
+    type: "FeatureCollection",
+    features: parts.flatMap((s) => pick(s).features),
+  });
+  let lawnSeen = false;
+  const grass = fc((s) => s.grass);
+  grass.features = grass.features.filter((f) => {
+    if (f.properties?.name !== "plot-lawn") return true;
+    if (lawnSeen) return false;
+    lawnSeen = true;
+    return true;
+  });
+  return {
+    buildings: fc((s) => s.buildings),
+    roads: fc((s) => s.roads),
+    grass,
+    elevatedRails: fc((s) => s.elevatedRails),
+    trees: fc((s) => s.trees),
+    vehicles: fc((s) => s.vehicles),
+    traffic: parts.flatMap((s) => s.traffic),
+    crosswalks: fc((s) => s.crosswalks),
+    props: fc((s) => s.props),
+  };
+}
+
 // Site-level tree and bush scatter, cached per loaded site (keyed by the site object).
 const siteScatterCache = new WeakMap<SiteData, ReturnType<typeof scatterTreesAndBushes>>();
 
@@ -1125,7 +1152,8 @@ export function buildCityScene(opts: {
   const centerPt = lonLatToUtm47N(opts.center);
   const buildingType = opts.buildingType ?? "condo";
   const disabledRules = opts.disabledRules ?? new Set<RuleId>();
-  const useRealBangkok = Boolean(opts.preserveRealContext && opts.site && opts.site.buildings.length > 0);
+  // A loaded tile with no buildings is still real context (a park or a river), not a reason to draw procedural streets.
+  const useRealBangkok = Boolean(opts.preserveRealContext && opts.site);
 
   const data = useRealBangkok
     ? {
