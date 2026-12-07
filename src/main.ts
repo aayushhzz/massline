@@ -524,17 +524,22 @@ function viewTileIds(): TileId[] {
   const lo = tileOf(TILE_GRID, { lon: box.west, lat: box.south });
   const hi = tileOf(TILE_GRID, { lon: box.east, lat: box.north });
   const mid = tileOf(TILE_GRID, { lon: (box.west + box.east) / 2, lat: (box.south + box.north) / 2 });
-  const candidates: TileId[] = [];
-  for (let i = lo.i; i <= hi.i; i++) for (let j = lo.j; j <= hi.j; j++) candidates.push({ i, j });
-  const dist = (t: TileId) => Math.hypot(t.i - mid.i, t.j - mid.j);
-  candidates.sort((a, b) => dist(a) - dist(b));
-  const out = new Map<string, TileId>();
-  for (const p of (model.valid?.ring ?? [CENTER]).map((q) => tileOf(TILE_GRID, q))) out.set(tileKey(p), p);
-  for (const t of candidates) {
-    if (out.size >= TILE_CAP) break;
-    out.set(tileKey(t), t);
+  // Radial order from the screen midpoint, so the load queue fills the middle of the screen first.
+  // The plot's own tiles are always kept, but sorted by the same distance, not put at the front.
+  const plotKeys = new Set<string>();
+  const all = new Map<string, TileId>();
+  for (let i = lo.i; i <= hi.i; i++) for (let j = lo.j; j <= hi.j; j++) all.set(tileKey({ i, j }), { i, j });
+  for (const p of (model.valid?.ring ?? [CENTER]).map((q) => tileOf(TILE_GRID, q))) {
+    plotKeys.add(tileKey(p));
+    all.set(tileKey(p), p);
   }
-  return [...out.values()];
+  const dist = (t: TileId) => Math.hypot(t.i - mid.i, t.j - mid.j);
+  const sorted = [...all.values()].sort((a, b) => dist(a) - dist(b));
+  const out: TileId[] = [];
+  for (const t of sorted) {
+    if (out.length < TILE_CAP || plotKeys.has(tileKey(t))) out.push(t);
+  }
+  return out;
 }
 
 function bakedFor(t: TileId): SiteData | null {
