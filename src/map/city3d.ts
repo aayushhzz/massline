@@ -476,6 +476,7 @@ function normalizeOsmColor(raw: string | null | undefined): string | null {
 function buildRealBangkokBuildings(
   buildings: Building[],
   plotPts: Pt[] | null,
+  heightCapM: number | null,
 ): FeatureCollection<Polygon> {
   const features: Feature<Polygon>[] = [];
 
@@ -493,7 +494,8 @@ function buildRealBangkokBuildings(
 
     const seed = hash2D(c.x * 0.07, c.y * 0.09);
     const baseH = Math.max(0, b.minHeightM ?? 0);
-    const topH = Math.max(baseH + 2.8, b.heightM);
+    // Context buildings follow the zone height cap (sources/rules.md via RULES.HEIGHT_CAP_M); the plot envelope is unchanged.
+    const topH = Math.max(baseH + 2.8, heightCapM === null ? b.heightM : Math.min(b.heightM, heightCapM));
     const totalH = topH - baseH;
     const ring = toLLRing(openPts);
     const osmColor = normalizeOsmColor(b.colour);
@@ -1172,7 +1174,7 @@ export function buildCityScene(opts: {
   const { traffic, crosswalks, streetlights } = buildRoadLifeFeatures(data.roads, centerPt, plotPts);
 
   const buildingsFC = useRealBangkok
-    ? buildRealBangkokBuildings(data.buildings, plotPts)
+    ? buildRealBangkokBuildings(data.buildings, plotPts, disabledRules.has("HEIGHT_CAP") ? null : RULES.HEIGHT_CAP_M)
     : {
         type: "FeatureCollection" as const,
         features: [

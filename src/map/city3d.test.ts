@@ -219,9 +219,10 @@ describe("city3d polygon 3D scene", () => {
       }],
     };
     const scene = buildCityScene({ site, plotRing: plotPts.map(utm47NToLonLat), center: CENTER, preserveRealContext: true });
-    // True 165m height preserved (not capped at 80m), no fake grid roads added
+    // Context buildings follow the zone height cap: the 165m tower is capped at HEIGHT_CAP_M (+ rooftop crown)
     const maxTop = Math.max(...scene.buildings.features.map((f) => Number(f.properties?.top ?? 0)));
-    expect(maxTop).toBeGreaterThanOrEqual(165);
+    expect(maxTop).toBeGreaterThanOrEqual(RULES.HEIGHT_CAP_M);
+    expect(maxTop).toBeLessThanOrEqual(RULES.HEIGHT_CAP_M + 3.5);
     expect(scene.roads.features).toHaveLength(1);
     expect(scene.elevatedRails.features).toHaveLength(1);
     expect(scene.waters.features).toHaveLength(2); // closed pond + open canal (buffered into a strip)
