@@ -27,17 +27,17 @@ never:
 - .claude/settings.json
 
 done_when:
-- [ ] A1 rules table matches RULES.md and every rule is cited (test: src/rules/table.test.ts)
-- [ ] A2 setbacks follow concave plot outline (test: src/geometry/footprint.test.ts "concave L plot")
-- [ ] A3 every rule changes the envelope on the test plot (test: src/geometry/envelope.test.ts "each rule matters")
-- [ ] A4 road-side sky plane steps back with height (test: src/geometry/envelope.test.ts "sky plane")
-- [ ] A5 GFA = sum of plates; FAR/OSR/open space computed (test: src/geometry/areas.test.ts)
-- [ ] A6 both designs inside envelope and checklists correct (test: src/designs/designs.test.ts)
-- [ ] A7 full recompute < 50 ms on 40-vertex plot (test: src/perf.test.ts)
-- [ ] A8 live update with no reload or console errors (test: e2e/live-update.spec.ts)
-- [ ] A9 invalid plot shows error, no crash (test: src/state/validate.test.ts)
-- [ ] Deployed link opens logged out (test: manual, recorded in PROGRESS.md with URL + timestamp)
-- [ ] Full suite green (test: harness/checks.sh)
+- [x] A1 rules table matches RULES.md and every rule is cited (test: src/rules/table.test.ts)
+- [x] A2 setbacks follow concave plot outline (test: src/geometry/footprint.test.ts "concave L plot")
+- [x] A3 every rule changes the envelope on the test plot (test: src/geometry/envelope.test.ts "each rule matters")
+- [x] A4 road-side sky plane steps back with height (test: src/geometry/envelope.test.ts "sky plane")
+- [x] A5 GFA = sum of plates; FAR/OSR/open space computed (test: src/geometry/areas.test.ts)
+- [x] A6 both designs inside envelope and checklists correct (test: src/designs/designs.test.ts)
+- [x] A7 full recompute < 50 ms on 40-vertex plot (test: src/perf.test.ts)
+- [x] A8 live update with no reload or console errors (test: e2e/live-update.spec.ts)
+- [x] A9 invalid plot shows error, no crash (test: src/state/validate.test.ts)
+- [x] Deployed link opens logged out (test: manual, recorded in PROGRESS.md with URL + timestamp)
+- [x] Full suite green (test: harness/checks.sh)
 
 Each task-specific test above must fail before the change and pass after it (`harness/checks.sh` must already pass before starting).
 
